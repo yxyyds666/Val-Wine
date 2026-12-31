@@ -47,6 +47,18 @@ enum GraphicsBackend: String, Codable, CaseIterable, Equatable {
     }
 }
 
+enum TranslationBackend: String, Codable, CaseIterable, Equatable {
+    case cross86 = "cross86"
+    case fex = "fex"
+
+    var displayName: String {
+        switch self {
+        case .cross86: return "cross86"
+        case .fex: return "FEX"
+        }
+    }
+}
+
 /// Persisted state stored at ~/Library/Application Support/Val-Wine/config/state.json
 struct ContainerState: Codable, Equatable {
     var isInstalled: Bool = false
@@ -65,6 +77,10 @@ struct ContainerState: Codable, Equatable {
     var graphicsBackend: GraphicsBackend = .dxmt
     /// Optional custom Molten3D backend directory (defaults to built-in runtime/lib/gfx-molten3d or backends/molten3d)
     var customMolten3DPath: String? = nil
+    /// CPU translation backend (cross86 or FEX; defaults to cross86)
+    var translationBackend: TranslationBackend = .cross86
+    /// Optional custom FEX Wine runtime directory (otherwise auto-discovers sibling *-fex runtime or backends/runtime-fex)
+    var customFEXRuntimePath: String? = nil
     var installedRuntimeVersion: String? = nil
     var runtimeUpdateBaseURL: String? = nil
     var isAnnouncementCollapsed: Bool = false
@@ -88,6 +104,8 @@ struct ContainerState: Codable, Equatable {
         devRuntimePath = try c.decodeIfPresent(String.self, forKey: .devRuntimePath)
         graphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .dxmt
         customMolten3DPath = try c.decodeIfPresent(String.self, forKey: .customMolten3DPath)
+        translationBackend = try c.decodeIfPresent(TranslationBackend.self, forKey: .translationBackend) ?? .cross86
+        customFEXRuntimePath = try c.decodeIfPresent(String.self, forKey: .customFEXRuntimePath)
         installedRuntimeVersion = try c.decodeIfPresent(String.self, forKey: .installedRuntimeVersion)
         runtimeUpdateBaseURL = try c.decodeIfPresent(String.self, forKey: .runtimeUpdateBaseURL)
         isAnnouncementCollapsed = try c.decodeIfPresent(Bool.self, forKey: .isAnnouncementCollapsed) ?? false
@@ -157,6 +175,7 @@ struct ContainerPaths {
     let managedRuntimeURL: URL
     let backendsURL: URL
     let molten3DBackendURL: URL
+    let fexRuntimeBackendURL: URL
     let prefixURL: URL
     let gamesURL: URL
     let configURL: URL
@@ -185,6 +204,7 @@ struct ContainerPaths {
         self.managedRuntimeURL = rootURL.appendingPathComponent("runtime", isDirectory: true)
         self.backendsURL = rootURL.appendingPathComponent("backends", isDirectory: true)
         self.molten3DBackendURL = backendsURL.appendingPathComponent("molten3d", isDirectory: true)
+        self.fexRuntimeBackendURL = backendsURL.appendingPathComponent("runtime-fex", isDirectory: true)
         self.prefixURL = rootURL.appendingPathComponent("prefix", isDirectory: true)
         self.gamesURL = rootURL.appendingPathComponent("games", isDirectory: true)
         self.configURL = rootURL.appendingPathComponent("config", isDirectory: true)
@@ -229,14 +249,86 @@ struct WineRuntimeInfo: Equatable {
     var dxmtDllPath: URL { libURL.appendingPathComponent("gfx-dxmt", isDirectory: true) }
     var molten3DDllPath: URL { libURL.appendingPathComponent("gfx-molten3d", isDirectory: true) }
     var vulkanICDURL: URL { rootURL.appendingPathComponent("share/vulkan/icd.d/MoltenVK_icd.json", isDirectory: false) }
+
+    /// Detects whether this Wine runtime directory is configured for FEX translation
+    var isFEXRuntime: Bool {
+        let fm = FileManager.default
+        let marker = rootURL.appendingPathComponent("translator.json", isDirectory: false)
+        if let data = try? Data(contentsOf: marker),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let name = obj["translator"] as? String {
+            return name.lowercased() == "fex"
+        }
+        let hasXtajitDll = fm.fileExists(atPath: libURL.appendingPathComponent("wine/aarch64-windows/xtajit64.dll").path)
+        let hasCross86Unix = fm.fileExists(atPath: libURL.appendingPathComponent("wine/aarch64-unix/xtajit64.so").path)
+        return hasXtajitDll && !hasCross86Unix
+    }
 }
 
 enum RuntimeResolver {
+    static func isValidRuntimeDirectory(_ dir: URL) -> Bool {
+        let fm = FileManager.default
+        let wine = dir.appendingPathComponent("bin/wine", isDirectory: false)
+        let wineserver = dir.appendingPathComponent("bin/wineserver", isDirectory: false)
+        return fm.isExecutableFile(atPath: wine.path) && fm.isExecutableFile(atPath: wineserver.path)
+    }
+
+    static func resolveFEXRuntime(
+        paths: ContainerPaths,
+        baseRuntime: WineRuntimeInfo?,
+        devRuntimePath: String? = nil,
+        customFEXRuntimePath: String? = nil
+    ) -> WineRuntimeInfo? {
+        if let baseRuntime, baseRuntime.isFEXRuntime {
+            return baseRuntime
+        }
+
+        var candidates: [(URL, String)] = []
+        if let customFEXRuntimePath, !customFEXRuntimePath.isEmpty {
+            candidates.append((URL(fileURLWithPath: customFEXRuntimePath, isDirectory: true), "自定义 FEX 运行库"))
+        }
+        if let base = baseRuntime?.rootURL {
+            let parent = base.deletingLastPathComponent()
+            let baseName = base.lastPathComponent
+            if !baseName.hasSuffix("-fex") {
+                candidates.append((parent.appendingPathComponent("\(baseName)-fex", isDirectory: true), "\(baseRuntime?.sourceLabel ?? "运行库") · FEX"))
+            }
+            candidates.append((parent.appendingPathComponent("runtime-val-wine-fex", isDirectory: true), "本地 FEX 运行库"))
+        }
+        if let devRuntimePath, !devRuntimePath.isEmpty {
+            let devURL = URL(fileURLWithPath: devRuntimePath, isDirectory: true)
+            let parent = devURL.deletingLastPathComponent()
+            let devName = devURL.lastPathComponent
+            if !devName.hasSuffix("-fex") {
+                candidates.append((parent.appendingPathComponent("\(devName)-fex", isDirectory: true), "本地开发运行库 · FEX"))
+            }
+            candidates.append((parent.appendingPathComponent("runtime-val-wine-fex", isDirectory: true), "本地开发运行库 · FEX"))
+        }
+        candidates.append((paths.fexRuntimeBackendURL, "托管 FEX 运行库"))
+
+        for (dir, label) in candidates {
+            if isValidRuntimeDirectory(dir) {
+                let info = WineRuntimeInfo(
+                    rootURL: dir,
+                    wineExecutable: dir.appendingPathComponent("bin/wine", isDirectory: false),
+                    wineserverExecutable: dir.appendingPathComponent("bin/wineserver", isDirectory: false),
+                    sourceLabel: label
+                )
+                if info.isFEXRuntime {
+                    return info
+                }
+            }
+        }
+        return nil
+    }
+
     static func resolve(
         paths: ContainerPaths,
         customPath: String? = nil,
         devRuntimePath: String? = nil,
-        preferDevRuntime: Bool = false
+        preferDevRuntime: Bool = false,
+        translationBackend: TranslationBackend = .cross86,
+        customFEXRuntimePath: String? = nil
     ) -> WineRuntimeInfo? {
         var candidates: [(URL, String)] = []
 
@@ -268,19 +360,29 @@ enum RuntimeResolver {
             }
         }
 
-        let fm = FileManager.default
+        var resolvedBase: WineRuntimeInfo? = nil
         for (dir, label) in candidates {
-            let wine = dir.appendingPathComponent("bin/wine", isDirectory: false)
-            let wineserver = dir.appendingPathComponent("bin/wineserver", isDirectory: false)
-            if fm.isExecutableFile(atPath: wine.path) && fm.isExecutableFile(atPath: wineserver.path) {
-                return WineRuntimeInfo(
+            if isValidRuntimeDirectory(dir) {
+                resolvedBase = WineRuntimeInfo(
                     rootURL: dir,
-                    wineExecutable: wine,
-                    wineserverExecutable: wineserver,
+                    wineExecutable: dir.appendingPathComponent("bin/wine", isDirectory: false),
+                    wineserverExecutable: dir.appendingPathComponent("bin/wineserver", isDirectory: false),
                     sourceLabel: label
                 )
+                break
             }
         }
-        return nil
+
+        if translationBackend == .fex,
+           let fexRuntime = resolveFEXRuntime(
+               paths: paths,
+               baseRuntime: resolvedBase,
+               devRuntimePath: preferDevRuntime ? devRuntimePath : nil,
+               customFEXRuntimePath: customFEXRuntimePath
+           ) {
+            return fexRuntime
+        }
+
+        return resolvedBase
     }
 }

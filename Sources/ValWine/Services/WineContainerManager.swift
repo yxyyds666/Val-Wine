@@ -73,7 +73,9 @@ final class WineContainerManager: ObservableObject {
             paths: resolvedPaths,
             customPath: loaded.customRuntimePath,
             devRuntimePath: loaded.devRuntimePath,
-            preferDevRuntime: loaded.developerMode
+            preferDevRuntime: loaded.developerMode,
+            translationBackend: loaded.translationBackend,
+            customFEXRuntimePath: loaded.customFEXRuntimePath
         )
         self.localRuntimeVersion = RuntimeUpdater.readLocalVersion(paths: resolvedPaths)?.version ?? loaded.installedRuntimeVersion
         refreshInitialPhase()
@@ -88,7 +90,7 @@ final class WineContainerManager: ObservableObject {
     }
 
     var isUsingDevRuntime: Bool {
-        state.developerMode && runtimeInfo?.sourceLabel == "本地开发运行库"
+        state.developerMode && (runtimeInfo?.sourceLabel.hasPrefix("本地开发运行库") == true)
     }
 
     private func resolveActiveRuntime() -> WineRuntimeInfo? {
@@ -96,7 +98,9 @@ final class WineContainerManager: ObservableObject {
             paths: paths,
             customPath: state.customRuntimePath,
             devRuntimePath: state.devRuntimePath,
-            preferDevRuntime: state.developerMode
+            preferDevRuntime: state.developerMode,
+            translationBackend: state.translationBackend,
+            customFEXRuntimePath: state.customFEXRuntimePath
         )
     }
 
@@ -295,20 +299,23 @@ final class WineContainerManager: ObservableObject {
             try cross86JSON.write(to: paths.cross86ConfigURL, atomically: true, encoding: .utf8)
         }
 
-        // Independent dxmt.conf (authentic Apple Silicon GPU passthrough; unlock FPS & D3D11_1 feature level)
+        // Independent dxmt.conf (Malt-DXMT competitive Mailbox + authentic Apple Silicon GPU passthrough)
         let needWriteDXMT: Bool = {
             guard fm.fileExists(atPath: paths.dxmtConfigURL.path),
                   let existing = try? String(contentsOf: paths.dxmtConfigURL, encoding: .utf8) else {
                 return true
             }
             return !existing.contains("d3d11.maxFeatureLevel")
+                || !existing.contains("dxmt.presentMode")
+                || existing.contains("d3d11.preferredMaxFrameRate")
         }()
         if needWriteDXMT {
             let dxmtConf = """
-            # Val-Wine Independent DXMT Configuration
+            # Val-Wine Independent Malt-DXMT Configuration
             d3d11.maxFeatureLevel = 11_1
             dxgi.syncInterval = 0
-            d3d11.preferredMaxFrameRate = 0
+            dxmt.presentMode = competitive
+            dxgi.framebufferOnly = True
             """
             try dxmtConf.write(to: paths.dxmtConfigURL, atomically: true, encoding: .utf8)
         }
@@ -373,7 +380,16 @@ final class WineContainerManager: ObservableObject {
             ? "+timestamp,-all,err+all,warn+ntoskrnl,warn+service,warn+module,err+mmdevapi,warn+mmdevapi,err+coreaudio,warn+coreaudio,fixme+ntoskrnl,fixme+wintrust,fixme+crypt32,fixme+bcrypt,fixme+secur32,fixme+wbemprox,fixme+advapi32,fixme+mfplat,fixme+mf,fixme+mfreadwrite,warn+mfplat,fixme+xaudio2,trace+service,-unwind,-virtual"
             : "-all"
         env["WINEDLLOVERRIDES"] = "winegstreamer,nvngx="
-        env["CROSS86_CONFIG"] = "C:\\windows\\cross86-config.json"
+        if runtime.isFEXRuntime {
+            env.removeValue(forKey: "CROSS86_CONFIG")
+            env["FEX_HIDEHYPERVISORBIT"] = "1"
+            // Match cross86 Double x87 precision so 80-bit x87 routines (e.g. Electron/libvips) run reliably on ARM64EC
+            env["FEX_X87REDUCEDPRECISION"] = "1"
+        } else {
+            env["CROSS86_CONFIG"] = "C:\\windows\\cross86-config.json"
+            env.removeValue(forKey: "FEX_HIDEHYPERVISORBIT")
+            env.removeValue(forKey: "FEX_X87REDUCEDPRECISION")
+        }
         env["DYLD_FALLBACK_LIBRARY_PATH"] = runtime.libURL.path
         env["VK_ICD_FILENAMES"] = runtime.vulkanICDURL.path
         env["VK_DRIVER_FILES"] = runtime.vulkanICDURL.path
@@ -419,7 +435,7 @@ final class WineContainerManager: ObservableObject {
             env["DXMT_CONFIG_FILE"] = paths.dxmtConfigURL.path
             env["DXMT_SHADER_CACHE_PATH"] = paths.dxmtCacheURL.path
             env["DXMT_LOG_LEVEL"] = "info"
-            env["DXMT_CONFIG"] = "dxgi.uncapPresent=True;dxgi.framebufferOnly=True"
+            env["DXMT_CONFIG"] = "dxgi.uncapPresent=True;dxmt.presentMode=competitive;dxgi.syncInterval=0;dxgi.framebufferOnly=True"
         }
 
         return env
@@ -1545,8 +1561,9 @@ final class WineContainerManager: ObservableObject {
                 // Pre-launch hygiene strictly inside our independent prefix
                 performPreLaunchHygiene()
 
-                // Apply or restore graphics backend symlinks cleanly without touching game data
+                // Apply or restore graphics & translation backend DLLs cleanly without touching game data
                 syncGraphicsBackendIntoPrefix()
+                syncTranslationBackendIntoPrefix(runtime: runtime)
 
                 let env = buildWineEnvironment(runtime: runtime)
 
@@ -1554,32 +1571,34 @@ final class WineContainerManager: ObservableObject {
                 try? await applyLauncherDPIIfNeeded(runtime: runtime, env: env, logURL: logURL)
                 guard !Task.isCancelled, phase == .launching else { return }
 
-                // Sync cross86-config.json before launch
-                let prefixCross86 = paths.driveCURL.appendingPathComponent("windows/cross86-config.json")
-                try? FileManager.default.removeItem(at: prefixCross86)
-                try? FileManager.default.copyItem(at: paths.cross86ConfigURL, to: prefixCross86)
+                if !runtime.isFEXRuntime {
+                    // Sync cross86-config.json before launch
+                    let prefixCross86 = paths.driveCURL.appendingPathComponent("windows/cross86-config.json")
+                    try? FileManager.default.removeItem(at: prefixCross86)
+                    try? FileManager.default.copyItem(at: paths.cross86ConfigURL, to: prefixCross86)
 
-                // Start cross86 shared code cache service if present in independent prefix
-                let cacheServiceExe = paths.driveCURL.appendingPathComponent("windows/system32/cross86-cache-service.exe")
-                if FileManager.default.fileExists(atPath: cacheServiceExe.path) {
-                    let userName = NSUserName()
-                    let cacheDir = paths.driveCURL.appendingPathComponent("users/\(userName)/AppData/Local/cross86/cache", isDirectory: true)
-                    try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-                    let cacheProc = Process()
-                    cacheProc.executableURL = runtime.wineExecutable
-                    cacheProc.arguments = [
-                        "C:\\windows\\system32\\cross86-cache-service.exe",
-                        "--cache-dir",
-                        "C:\\users\\\(userName)\\AppData\\Local\\cross86\\cache"
-                    ]
-                    cacheProc.environment = env
-                    cacheProc.currentDirectoryURL = paths.driveCURL
-                    if let h = openAppendFileHandle(for: logURL) {
-                        cacheProc.standardOutput = h
-                        cacheProc.standardError = h
+                    // Start cross86 shared code cache service if present in independent prefix
+                    let cacheServiceExe = paths.driveCURL.appendingPathComponent("windows/system32/cross86-cache-service.exe")
+                    if FileManager.default.fileExists(atPath: cacheServiceExe.path) {
+                        let userName = NSUserName()
+                        let cacheDir = paths.driveCURL.appendingPathComponent("users/\(userName)/AppData/Local/cross86/cache", isDirectory: true)
+                        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                        let cacheProc = Process()
+                        cacheProc.executableURL = runtime.wineExecutable
+                        cacheProc.arguments = [
+                            "C:\\windows\\system32\\cross86-cache-service.exe",
+                            "--cache-dir",
+                            "C:\\users\\\(userName)\\AppData\\Local\\cross86\\cache"
+                        ]
+                        cacheProc.environment = env
+                        cacheProc.currentDirectoryURL = paths.driveCURL
+                        if let h = openAppendFileHandle(for: logURL) {
+                            cacheProc.standardOutput = h
+                            cacheProc.standardError = h
+                        }
+                        try? cacheProc.run()
+                        try? await Task.sleep(nanoseconds: 600_000_000)
                     }
-                    try? cacheProc.run()
-                    try? await Task.sleep(nanoseconds: 600_000_000)
                 }
                 guard !Task.isCancelled, phase == .launching else { return }
 
@@ -1604,9 +1623,17 @@ final class WineContainerManager: ObservableObject {
                 // Monitor both initial process and wineserver -w so detached child login/game stays tracked
                 monitorTask?.cancel()
                 let wineserverExec = runtime.wineserverExecutable
+                let sessionLogPath = logURL.path
+                let backendTag = "\(runtime.isFEXRuntime ? "FEX" : "cross86")/\(effectiveGraphicsBackend.displayName)"
                 monitorTask = Task { [weak self] in
                     await Task.detached {
                         proc.waitUntilExit()
+                        let exitLine = "[Val-Wine] primary process exited status=\(proc.terminationStatus) reason=\(proc.terminationReason.rawValue) backend=\(backendTag)\n"
+                        if let h = FileHandle(forWritingAtPath: sessionLogPath) {
+                            h.seekToEndOfFile()
+                            h.write(Data(exitLine.utf8))
+                            try? h.close()
+                        }
 
                         // Stage B: wait until all processes inside this independent WINEPREFIX exit
                         let wsWait = Process()
@@ -1617,6 +1644,12 @@ final class WineContainerManager: ObservableObject {
                         wsWait.standardError = FileHandle.nullDevice
                         try? wsWait.run()
                         wsWait.waitUntilExit()
+                        let wsLine = "[Val-Wine] wineserver -w exited status=\(wsWait.terminationStatus)\n"
+                        if let h = FileHandle(forWritingAtPath: sessionLogPath) {
+                            h.seekToEndOfFile()
+                            h.write(Data(wsLine.utf8))
+                            try? h.close()
+                        }
                     }.value
 
                     guard !Task.isCancelled, let self else { return }
@@ -1696,7 +1729,9 @@ final class WineContainerManager: ObservableObject {
             paths: exitPaths,
             customPath: loaded.customRuntimePath,
             devRuntimePath: loaded.devRuntimePath,
-            preferDevRuntime: loaded.developerMode
+            preferDevRuntime: loaded.developerMode,
+            translationBackend: loaded.translationBackend,
+            customFEXRuntimePath: loaded.customFEXRuntimePath
         )
         Self.killContainerProcessesSync(runtime: runtime, prefixPath: exitPrefixPath)
     }
@@ -1990,15 +2025,149 @@ final class WineContainerManager: ObservableObject {
         runtimeInfo = resolveActiveRuntime()
         saveState()
         syncGraphicsBackendIntoPrefix()
+        if let active = runtimeInfo {
+            syncTranslationBackendIntoPrefix(runtime: active)
+        }
         if state.developerMode {
-            let backendTag = effectiveGraphicsBackend.displayName
+            let backendTag = "\(effectiveTranslationBackend.displayName) · \(effectiveGraphicsBackend.displayName)"
             if isUsingDevRuntime, let devName = runtimeInfo?.rootURL.lastPathComponent {
                 statusBannerMessage = "已切至开发版运行库（\(devName) · \(backendTag)，共享游戏数据）并开启诊断日志"
             } else {
                 statusBannerMessage = "已开启开发者模式（\(backendTag)）：下次启动自动抓取全量诊断日志"
             }
         } else {
-            statusBannerMessage = "已切回用户版云端运行库（\(effectiveGraphicsBackend.displayName)，共享游戏数据）：下次启动静默运行"
+            statusBannerMessage = "已切回用户版云端运行库（\(effectiveTranslationBackend.displayName) · \(effectiveGraphicsBackend.displayName)，共享游戏数据）：下次启动静默运行"
+        }
+    }
+
+    // MARK: - CPU Translation Backend Switching (cross86 / FEX)
+
+    var resolvedFEXRuntime: WineRuntimeInfo? {
+        let baseRuntime = RuntimeResolver.resolve(
+            paths: paths,
+            customPath: state.customRuntimePath,
+            devRuntimePath: state.devRuntimePath,
+            preferDevRuntime: state.developerMode,
+            translationBackend: .cross86,
+            customFEXRuntimePath: state.customFEXRuntimePath
+        )
+        return RuntimeResolver.resolveFEXRuntime(
+            paths: paths,
+            baseRuntime: baseRuntime,
+            devRuntimePath: state.devRuntimePath,
+            customFEXRuntimePath: state.customFEXRuntimePath
+        )
+    }
+
+    var isFEXAvailable: Bool {
+        resolvedFEXRuntime != nil
+    }
+
+    var effectiveTranslationBackend: TranslationBackend {
+        if let rt = runtimeInfo, rt.isFEXRuntime {
+            return .fex
+        }
+        if state.translationBackend == .fex && isFEXAvailable {
+            return .fex
+        }
+        return .cross86
+    }
+
+    var fexRuntimeSummary: String? {
+        guard let fex = resolvedFEXRuntime else { return nil }
+        let marker = fex.rootURL.appendingPathComponent("translator.json", isDirectory: false)
+        if let data = try? Data(contentsOf: marker),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let source = obj["source"] as? String, !source.isEmpty {
+            return source
+        }
+        return fex.rootURL.lastPathComponent
+    }
+
+    func setTranslationBackend(_ backend: TranslationBackend) {
+        guard !phase.isRunningOrTransitioning else {
+            statusBannerMessage = "请先关闭正在运行的游戏，再切换 CPU 转译后端。"
+            return
+        }
+        if backend == .fex && !isFEXAvailable {
+            statusBannerMessage = "未检测到 FEX 运行库，请先配置本地 FEX 运行库目录（例如 runtime-val-wine-fex）。"
+            return
+        }
+        state.translationBackend = backend
+        runtimeInfo = resolveActiveRuntime()
+        saveState()
+        syncGraphicsBackendIntoPrefix()
+        if let active = runtimeInfo {
+            syncTranslationBackendIntoPrefix(runtime: active)
+        }
+        if backend == .fex {
+            statusBannerMessage = "已切换 CPU 转译后端至 FEX（\(fexRuntimeSummary ?? "Malt-Fex")），下次启动生效"
+        } else {
+            statusBannerMessage = "已切换 CPU 转译后端回 cross86，下次启动生效"
+        }
+    }
+
+    func chooseCustomFEXRuntimeDirectory() {
+        guard !phase.isRunningOrTransitioning else {
+            statusBannerMessage = "请先关闭正在运行的游戏，再选择 FEX 运行库。"
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "选择 FEX Wine 运行库目录（包含 bin/wine 与 Malt-Fex xtajit64.dll）"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let dir = panel.url else { return }
+        guard RuntimeResolver.isValidRuntimeDirectory(dir) else {
+            statusBannerMessage = "所选目录不是有效的 Wine 运行库（缺少 bin/wine 或 bin/wineserver）"
+            return
+        }
+        let candidate = WineRuntimeInfo(
+            rootURL: dir,
+            wineExecutable: dir.appendingPathComponent("bin/wine", isDirectory: false),
+            wineserverExecutable: dir.appendingPathComponent("bin/wineserver", isDirectory: false),
+            sourceLabel: "自定义 FEX 运行库"
+        )
+        guard candidate.isFEXRuntime else {
+            statusBannerMessage = "所选目录看起来是 cross86 运行库（检测到 xtajit64.so），请选择 FEX 运行库。"
+            return
+        }
+        state.customFEXRuntimePath = dir.path
+        runtimeInfo = resolveActiveRuntime()
+        saveState()
+        objectWillChange.send()
+        statusBannerMessage = "已关联 FEX 运行库：\(dir.lastPathComponent)"
+    }
+
+    func clearCustomFEXRuntimeDirectory() {
+        state.customFEXRuntimePath = nil
+        if !isFEXAvailable && state.translationBackend == .fex {
+            state.translationBackend = .cross86
+        }
+        runtimeInfo = resolveActiveRuntime()
+        saveState()
+        if let active = runtimeInfo {
+            syncTranslationBackendIntoPrefix(runtime: active)
+        }
+        objectWillChange.send()
+        statusBannerMessage = "已恢复默认 FEX 运行库自动检测路径"
+    }
+
+    /// Ensure prefix system32/xtajit64.dll and xtajit.dll always match the active translation backend (cross86 vs FEX).
+    private func syncTranslationBackendIntoPrefix(runtime: WineRuntimeInfo) {
+        let fm = FileManager.default
+        let system32 = paths.driveCURL.appendingPathComponent("windows/system32", isDirectory: true)
+        guard fm.fileExists(atPath: system32.path) else { return }
+
+        let srcDir = runtime.libURL.appendingPathComponent("wine/aarch64-windows", isDirectory: true)
+        for name in ["xtajit64.dll", "xtajit.dll"] {
+            let src = srcDir.appendingPathComponent(name)
+            let dst = system32.appendingPathComponent(name)
+            guard fm.fileExists(atPath: src.path) else { continue }
+            if fm.fileExists(atPath: dst.path) {
+                try? fm.removeItem(at: dst)
+            }
+            try? fm.copyItem(at: src, to: dst)
         }
     }
 
@@ -2029,8 +2198,12 @@ final class WineContainerManager: ObservableObject {
         return nil
     }
 
+    var isHostMetal4Supported: Bool {
+        ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+    }
+
     var isMolten3DAvailable: Bool {
-        resolvedMolten3DURL != nil
+        isHostMetal4Supported && resolvedMolten3DURL != nil
     }
 
     var effectiveGraphicsBackend: GraphicsBackend {
@@ -2067,8 +2240,12 @@ final class WineContainerManager: ObservableObject {
             statusBannerMessage = "请先关闭正在运行的游戏，再切换渲染后端。"
             return
         }
+        if backend == .molten3d && !isHostMetal4Supported {
+            statusBannerMessage = "Molten3D 渲染后端需要 macOS 26 及以上系统（Metal 4），当前系统请使用默认 DXMT。"
+            return
+        }
         if backend == .molten3d && !isMolten3DAvailable {
-            statusBannerMessage = "当前运行时未内置 Molten3D 后端，请先升级运行时至 Vw 1.0.3 或点击「导入 Molten3D」。"
+            statusBannerMessage = "当前运行时未内置 Molten3D 后端，请先升级运行时或点击「自定义导入」。"
             return
         }
         state.graphicsBackend = backend

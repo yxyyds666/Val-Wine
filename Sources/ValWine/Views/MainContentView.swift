@@ -272,9 +272,13 @@ struct MainContentView: View {
                     }) {
                         HStack(spacing: 5) {
                             Circle()
-                                .fill(manager.effectiveGraphicsBackend == .molten3d ? Color(hex: 0x38BDF8) : Color(hex: 0x34D399))
+                                .fill(manager.state.developerMode && manager.effectiveTranslationBackend == .fex
+                                      ? Color(hex: 0xA855F7)
+                                      : (manager.effectiveGraphicsBackend == .molten3d ? Color(hex: 0x38BDF8) : Color(hex: 0x34D399)))
                                 .frame(width: 6, height: 6)
-                            Text(manager.effectiveGraphicsBackend.displayName)
+                            Text(manager.state.developerMode
+                                 ? "\(manager.effectiveTranslationBackend.displayName) · \(manager.effectiveGraphicsBackend.displayName)"
+                                 : manager.effectiveGraphicsBackend.displayName)
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .tracking(0.4)
                         }
@@ -289,7 +293,7 @@ struct MainContentView: View {
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help("当前渲染后端：\(manager.effectiveGraphicsBackend.displayName)（点击打开设置切换）")
+                    .help("当前后端：转译 \(manager.effectiveTranslationBackend.displayName) · 渲染 \(manager.effectiveGraphicsBackend.displayName)（点击打开设置切换）")
                     .onHover { hovering in
                         if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
                     }
@@ -323,9 +327,9 @@ struct MainContentView: View {
                     .buttonStyle(.plain)
                     .help(manager.state.developerMode
                           ? (manager.isUsingDevRuntime
-                             ? "当前：开发版运行库（\(manager.runtimeInfo?.rootURL.lastPathComponent ?? "") · 后端 \(manager.effectiveGraphicsBackend.displayName)，共享游戏数据 + 诊断日志）"
-                             : "当前：开发者模式（后端 \(manager.effectiveGraphicsBackend.displayName) + 全量诊断日志）")
-                          : "当前：用户版云端运行库（后端 \(manager.effectiveGraphicsBackend.displayName) · WINEDEBUG=-all）")
+                             ? "当前：开发版运行库（\(manager.runtimeInfo?.rootURL.lastPathComponent ?? "") · \(manager.effectiveTranslationBackend.displayName) · \(manager.effectiveGraphicsBackend.displayName)，共享游戏数据 + 诊断日志）"
+                             : "当前：开发者模式（\(manager.effectiveTranslationBackend.displayName) · \(manager.effectiveGraphicsBackend.displayName) + 全量诊断日志）")
+                          : "当前：用户版云端运行库（\(manager.effectiveTranslationBackend.displayName) · \(manager.effectiveGraphicsBackend.displayName) · WINEDEBUG=-all）")
                     .onHover { hovering in
                         if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
                     }
