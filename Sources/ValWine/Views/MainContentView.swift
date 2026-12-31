@@ -551,7 +551,7 @@ struct MainContentView: View {
         }
         switch manager.phase {
         case .checkingVersion:
-            return "正在自检本地版本与云端版本清单..."
+            return "正在自检本地版本与全部运行库完整性..."
         case .launching:
             return "正在拉起独立容器与官方启动器..."
         case .running:
@@ -686,7 +686,7 @@ struct MainContentView: View {
     private var ctaLabel: String {
         switch manager.phase {
         case .checkingVersion:
-            return "检查版本"
+            return "自检中"
         case .launching:
             return "正在启动"
         case .stopping:

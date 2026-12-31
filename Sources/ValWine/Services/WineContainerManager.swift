@@ -1254,6 +1254,32 @@ final class WineContainerManager: ObservableObject {
             }
 
             guard !Task.isCancelled, self.phase == .checkingVersion else { return }
+
+            // Stage 2: Verify PE Authenticode signatures across all runtime & container libraries (auto-healing stale prefix copies)
+            if let activeRuntime = self.runtimeInfo {
+                self.statusBannerMessage = "正在校验全部运行库文件完整性与签名..."
+                let sigReport = await Task.detached(priority: .userInitiated) { [paths = self.paths] in
+                    PESignatureVerifier.verifyAndHeal(runtime: activeRuntime, paths: paths)
+                }.value
+                guard !Task.isCancelled, self.phase == .checkingVersion else { return }
+
+                if !sigReport.isHealthy {
+                    self.phase = .ready
+                    let detail = "启动前库文件校验发现 \(sigReport.totalUnsigned) 个文件缺少完整签名（\(sigReport.sampleUnsignedNames) 等），请点击下方「重新校验 / 修复运行时」升级完整全签运行库。"
+                    self.statusBannerMessage = "签名自检未通过（缺签 \(sigReport.totalUnsigned) 个库），请先修复运行时"
+                    self.updateErrorMessage = detail
+                    self.showUpdateSheet = true
+                    return
+                }
+
+                if sigReport.repairedPrefixCount > 0 {
+                    self.statusBannerMessage = "版本与全部 \(sigReport.checkedRuntimeCount) 个库校验通过（已自动修复 \(sigReport.repairedPrefixCount) 个容器库）"
+                } else {
+                    self.statusBannerMessage = "版本与全部 \(sigReport.checkedRuntimeCount) 个库签名自检通过"
+                }
+            }
+
+            guard !Task.isCancelled, self.phase == .checkingVersion else { return }
             self.startGame()
         }
     }
