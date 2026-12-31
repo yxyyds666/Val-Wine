@@ -11,7 +11,7 @@ struct MainContentView: View {
     }
 
     private var isBusy: Bool {
-        manager.phase == .launching || manager.phase == .stopping
+        manager.phase == .checkingVersion || manager.phase == .launching || manager.phase == .stopping
     }
 
     var body: some View {
@@ -46,6 +46,9 @@ struct MainContentView: View {
         }
         .sheet(isPresented: $manager.showCommunitySheet) {
             CommunityGroupSheetView(manager: manager)
+        }
+        .sheet(isPresented: $manager.showHardwareSheet) {
+            HardwarePassthroughSheetView(manager: manager)
         }
         .onAppear {
             withAnimation(.easeInOut(duration: 1.3).repeatForever(autoreverses: true)) {
@@ -241,6 +244,34 @@ struct MainContentView: View {
                     }
 
                     if manager.state.developerMode {
+                        Button(action: {
+                            manager.refreshHardwarePassthroughReport()
+                            manager.showHardwareSheet = true
+                        }) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "cpu.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Color(hex: 0x34D399))
+                                Text("硬件透传")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.white.opacity(0.88))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.42))
+                            .overlay(
+                                Capsule()
+                                    .stroke(Color(hex: 0x34D399).opacity(0.42), lineWidth: 1)
+                            )
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("查看本机真实硬件透传与一机一码档案（仅开发者模式可见）")
+                        .onHover { hovering in
+                            if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+                        }
+                        .transition(.opacity.combined(with: .move(edge: .trailing)))
+
                         Button(action: { manager.openLogsDirectory() }) {
                             HStack(spacing: 5) {
                                 Image(systemName: "doc.text.magnifyingglass")
@@ -272,13 +303,9 @@ struct MainContentView: View {
                     }) {
                         HStack(spacing: 5) {
                             Circle()
-                                .fill(manager.state.developerMode && manager.effectiveTranslationBackend == .fex
-                                      ? Color(hex: 0xA855F7)
-                                      : (manager.effectiveGraphicsBackend == .molten3d ? Color(hex: 0x38BDF8) : Color(hex: 0x34D399)))
+                                .fill(manager.effectiveGraphicsBackend == .molten3d ? Color(hex: 0x38BDF8) : Color(hex: 0x34D399))
                                 .frame(width: 6, height: 6)
-                            Text(manager.state.developerMode
-                                 ? "\(manager.effectiveTranslationBackend.displayName) · \(manager.effectiveGraphicsBackend.displayName)"
-                                 : manager.effectiveGraphicsBackend.displayName)
+                            Text(manager.effectiveGraphicsBackend.displayName)
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .tracking(0.4)
                         }
@@ -293,7 +320,7 @@ struct MainContentView: View {
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help("当前后端：转译 \(manager.effectiveTranslationBackend.displayName) · 渲染 \(manager.effectiveGraphicsBackend.displayName)（点击打开设置切换）")
+                    .help("当前渲染后端：\(manager.effectiveGraphicsBackend.displayName)（点击打开设置切换）")
                     .onHover { hovering in
                         if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
                     }
@@ -327,9 +354,9 @@ struct MainContentView: View {
                     .buttonStyle(.plain)
                     .help(manager.state.developerMode
                           ? (manager.isUsingDevRuntime
-                             ? "当前：开发版运行库（\(manager.runtimeInfo?.rootURL.lastPathComponent ?? "") · \(manager.effectiveTranslationBackend.displayName) · \(manager.effectiveGraphicsBackend.displayName)，共享游戏数据 + 诊断日志）"
-                             : "当前：开发者模式（\(manager.effectiveTranslationBackend.displayName) · \(manager.effectiveGraphicsBackend.displayName) + 全量诊断日志）")
-                          : "当前：用户版云端运行库（\(manager.effectiveTranslationBackend.displayName) · \(manager.effectiveGraphicsBackend.displayName) · WINEDEBUG=-all）")
+                             ? "当前：开发版运行库（\(manager.runtimeInfo?.rootURL.lastPathComponent ?? "") · \(manager.effectiveGraphicsBackend.displayName)，共享游戏数据 + 诊断日志）"
+                             : "当前：开发者模式（\(manager.effectiveGraphicsBackend.displayName) + 诊断日志）")
+                          : "当前：用户版云端运行库（\(manager.effectiveGraphicsBackend.displayName) · WINEDEBUG=-all）")
                     .onHover { hovering in
                         if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
                     }
@@ -523,6 +550,8 @@ struct MainContentView: View {
             return banner
         }
         switch manager.phase {
+        case .checkingVersion:
+            return "正在自检本地版本与云端版本清单..."
         case .launching:
             return "正在拉起独立容器与官方启动器..."
         case .running:
@@ -541,7 +570,7 @@ struct MainContentView: View {
     }
 
     private var statusIndicatorDot: some View {
-        let isActiveRed = manager.phase == .running || manager.phase == .launching || manager.phase == .stopping
+        let isActiveRed = manager.phase == .running || manager.phase == .checkingVersion || manager.phase == .launching || manager.phase == .stopping
         let dotColor: Color = isActiveRed ? Color.valRed : Color(hex: 0x34D399)
 
         return Circle()
@@ -656,6 +685,8 @@ struct MainContentView: View {
 
     private var ctaLabel: String {
         switch manager.phase {
+        case .checkingVersion:
+            return "检查版本"
         case .launching:
             return "正在启动"
         case .stopping:
