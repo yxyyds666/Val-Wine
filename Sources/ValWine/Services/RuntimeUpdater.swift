@@ -81,6 +81,7 @@ struct RuntimeUpdateProgress: Equatable {
 enum RuntimeUpdaterError: LocalizedError {
     case invalidURL(String)
     case httpError(Int, String)
+    case downloadFailed(file: String, attempts: Int, reason: String)
     case invalidManifest(String)
     case checksumMismatch(file: String, expected: String, actual: String)
     case unsafePath(String)
@@ -95,6 +96,8 @@ enum RuntimeUpdaterError: LocalizedError {
             return "无效的云端地址：\(url)"
         case let .httpError(code, url):
             return "云端请求失败（HTTP \(code)）：\(url)"
+        case let .downloadFailed(file, attempts, reason):
+            return "下载 \(file) 失败（已自动重试 \(attempts) 次）：\(reason)"
         case let .invalidManifest(msg):
             return "版本清单格式异常：\(msg)"
         case let .checksumMismatch(file, expected, actual):
@@ -148,18 +151,21 @@ final class RuntimeUpdater: @unchecked Sendable {
     static let defaultBaseURL = "https://dl.yuxi0625.top"
 
     private let session: URLSession
+    private let downloadHub: SharedDownloadSession
 
     init() {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         cfg.urlCache = nil
-        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 3600
+        cfg.httpMaximumConnectionsPerHost = 4
         cfg.httpAdditionalHeaders = [
             "User-Agent": "Val-Wine-Launcher/1.0",
             "Cache-Control": "no-cache"
         ]
         self.session = URLSession(configuration: cfg)
+        self.downloadHub = SharedDownloadSession()
     }
 
     // MARK: - Local Version Helpers
@@ -390,8 +396,8 @@ final class RuntimeUpdater: @unchecked Sendable {
                 detail: "并发下载并逐一校验 SHA-256"
             ))
 
-            // Bounded-concurrency download loop (up to 6 concurrent objects)
-            let maxConcurrency = 6
+            // Bounded-concurrency download loop (3 concurrent streams over shared HTTP/2 session)
+            let maxConcurrency = 3
             let completed = LockedCounter()
             try await withThrowingTaskGroup(of: Void.self) { group in
                 var nextIdx = 0
@@ -410,7 +416,7 @@ final class RuntimeUpdater: @unchecked Sendable {
                         let outFile = stagingDir.appendingPathComponent("files").appendingPathComponent(relPath)
                         try FileManager.default.createDirectory(at: outFile.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-                        try await self.downloadFile(from: objURL, to: gzFile, onByteProgress: nil)
+                        try await self.downloadFile(from: objURL, to: gzFile, label: relPath, onByteProgress: nil)
                         defer { try? FileManager.default.removeItem(at: gzFile) }
 
                         if objRel.hasSuffix(".gz") {
@@ -844,49 +850,98 @@ final class RuntimeUpdater: @unchecked Sendable {
 
     // MARK: - Networking & Archive Helpers
 
-    private func fetchData(from url: URL) async throws -> Data {
-        var req = URLRequest(url: url)
-        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        let (data, response) = try await session.data(for: req)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw RuntimeUpdaterError.httpError(http.statusCode, url.absoluteString)
+    private static func isRetryableNetworkError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if case RuntimeUpdaterError.cancelled = error { return false }
+        if case let RuntimeUpdaterError.httpError(code, _) = error {
+            return code == 429 || (500...599).contains(code)
         }
-        return data
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case NSURLErrorTimedOut,
+                 NSURLErrorNetworkConnectionLost,
+                 NSURLErrorCannotConnectToHost,
+                 NSURLErrorCannotFindHost,
+                 NSURLErrorDNSLookupFailed,
+                 NSURLErrorNotConnectedToInternet,
+                 NSURLErrorResourceUnavailable,
+                 NSURLErrorSecureConnectionFailed:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    private func fetchData(from url: URL, maxAttempts: Int = 3) async throws -> Data {
+        var lastError: Error?
+        for attempt in 1...max(1, maxAttempts) {
+            try Task.checkCancellation()
+            do {
+                var req = URLRequest(url: url)
+                req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                req.timeoutInterval = 60
+                let (data, response) = try await session.data(for: req)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw RuntimeUpdaterError.httpError(http.statusCode, url.absoluteString)
+                }
+                return data
+            } catch {
+                lastError = error
+                if attempt < maxAttempts && Self.isRetryableNetworkError(error) {
+                    let delayNs = UInt64(1 << (attempt - 1)) * 1_000_000_000
+                    try await Task.sleep(nanoseconds: delayNs)
+                    continue
+                }
+                throw error
+            }
+        }
+        throw lastError ?? RuntimeUpdaterError.invalidURL(url.absoluteString)
     }
 
     private func downloadFile(
         from url: URL,
         to destination: URL,
+        label: String? = nil,
+        maxAttempts: Int = 3,
         onByteProgress: (@Sendable (Int64, Int64) -> Void)?
     ) async throws {
-        let delegate = StreamingDownloadDelegate(onProgress: onByteProgress)
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        cfg.urlCache = nil
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 3600
-        cfg.httpAdditionalHeaders = ["User-Agent": "Val-Wine-Launcher/1.0"]
+        let displayName = label ?? destination.lastPathComponent
+        var lastError: Error?
 
-        let dlSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        defer { dlSession.finishTasksAndInvalidate() }
-
-        let tempURL: URL = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                delegate.continuation = continuation
-                let task = dlSession.downloadTask(with: url)
-                delegate.task = task
-                task.resume()
+        for attempt in 1...max(1, maxAttempts) {
+            try Task.checkCancellation()
+            do {
+                let tempURL = try await downloadHub.download(from: url, onProgress: onByteProgress)
+                let fm = FileManager.default
+                try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: destination.path) {
+                    try fm.removeItem(at: destination)
+                }
+                try fm.moveItem(at: tempURL, to: destination)
+                return
+            } catch {
+                lastError = error
+                if attempt < maxAttempts && Self.isRetryableNetworkError(error) {
+                    let delayNs = UInt64(1 << (attempt - 1)) * 1_000_000_000
+                    try await Task.sleep(nanoseconds: delayNs)
+                    continue
+                }
+                if case RuntimeUpdaterError.cancelled = error { throw error }
+                if error is CancellationError { throw RuntimeUpdaterError.cancelled }
+                if maxAttempts > 1 && Self.isRetryableNetworkError(error) {
+                    throw RuntimeUpdaterError.downloadFailed(
+                        file: displayName,
+                        attempts: attempt,
+                        reason: error.localizedDescription
+                    )
+                }
+                throw error
             }
-        } onCancel: {
-            delegate.cancel()
         }
-
-        let fm = FileManager.default
-        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if fm.fileExists(atPath: destination.path) {
-            try fm.removeItem(at: destination)
-        }
-        try fm.moveItem(at: tempURL, to: destination)
+        throw lastError ?? RuntimeUpdaterError.downloadFailed(file: displayName, attempts: maxAttempts, reason: "未知网络错误")
     }
 
     private static func extractTarArchive(archive: URL, destination: URL) throws {
@@ -997,30 +1052,69 @@ private final class LockedCounter: @unchecked Sendable {
     }
 }
 
-private final class StreamingDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private let onProgress: (@Sendable (Int64, Int64) -> Void)?
+private final class SharedDownloadSession: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private final class Entry {
+        let onProgress: (@Sendable (Int64, Int64) -> Void)?
+        var continuation: CheckedContinuation<URL, Error>?
+        weak var task: URLSessionDownloadTask?
+        var resumed = false
+
+        init(onProgress: (@Sendable (Int64, Int64) -> Void)?) {
+            self.onProgress = onProgress
+        }
+    }
+
     private let lock = NSLock()
-    private var resumed = false
-    var continuation: CheckedContinuation<URL, Error>?
-    weak var task: URLSessionDownloadTask?
+    private var entries: [Int: Entry] = [:]
+    private var session: URLSession!
 
-    init(onProgress: (@Sendable (Int64, Int64) -> Void)?) {
-        self.onProgress = onProgress
+    override init() {
+        super.init()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 3600
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.httpAdditionalHeaders = ["User-Agent": "Val-Wine-Launcher/1.0"]
+        self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }
 
-    func cancel() {
-        task?.cancel()
+    deinit {
+        session?.invalidateAndCancel()
     }
 
-    private func finish(with result: Result<URL, Error>) {
+    func download(from url: URL, onProgress: (@Sendable (Int64, Int64) -> Void)?) async throws -> URL {
+        let entry = Entry(onProgress: onProgress)
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.timeoutInterval = 60
+        let task = session.downloadTask(with: req)
+        let taskId = task.taskIdentifier
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                entry.continuation = continuation
+                entry.task = task
+                entries[taskId] = entry
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func finish(taskId: Int, with result: Result<URL, Error>) {
         lock.lock()
-        guard !resumed else {
+        guard let entry = entries.removeValue(forKey: taskId), !entry.resumed else {
             lock.unlock()
             return
         }
-        resumed = true
-        let cont = continuation
-        continuation = nil
+        entry.resumed = true
+        let cont = entry.continuation
+        entry.continuation = nil
         lock.unlock()
         cont?.resume(with: result)
     }
@@ -1032,30 +1126,34 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDownloadDeleg
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        onProgress?(totalBytesWritten, totalBytesExpectedToWrite)
+        lock.lock()
+        let cb = entries[downloadTask.taskIdentifier]?.onProgress
+        lock.unlock()
+        cb?(totalBytesWritten, totalBytesExpectedToWrite)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let taskId = downloadTask.taskIdentifier
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            finish(with: .failure(RuntimeUpdaterError.httpError(http.statusCode, downloadTask.originalRequest?.url?.absoluteString ?? "")))
+            finish(taskId: taskId, with: .failure(RuntimeUpdaterError.httpError(http.statusCode, downloadTask.originalRequest?.url?.absoluteString ?? "")))
             return
         }
-        // Move out of URLSession's ephemeral temp location immediately before callback returns
         let preserved = FileManager.default.temporaryDirectory.appendingPathComponent("valwine-dl-\(UUID().uuidString)")
         do {
             try FileManager.default.moveItem(at: location, to: preserved)
-            finish(with: .success(preserved))
+            finish(taskId: taskId, with: .success(preserved))
         } catch {
-            finish(with: .failure(error))
+            finish(taskId: taskId, with: .failure(error))
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
+        let taskId = task.taskIdentifier
         if (error as NSError).code == NSURLErrorCancelled {
-            finish(with: .failure(RuntimeUpdaterError.cancelled))
+            finish(taskId: taskId, with: .failure(RuntimeUpdaterError.cancelled))
         } else {
-            finish(with: .failure(error))
+            finish(taskId: taskId, with: .failure(error))
         }
     }
 }
