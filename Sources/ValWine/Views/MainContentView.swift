@@ -113,6 +113,19 @@ struct MainContentView: View {
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
+
+                        if manager.isStageManagerEnabled && manager.errorMessage == nil {
+                            HStack(spacing: 5) {
+                                Image(systemName: "squares.leading.rectangle")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(Color(hex: 0xFBBF24))
+                                Text("检测到台前调度已开启（已启用弹窗跟随兼容，如登录框异常可在控制中心临时关闭）")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(Color(hex: 0xFDE68A).opacity(0.82))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
                     }
 
                     Spacer()

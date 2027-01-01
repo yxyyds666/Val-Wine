@@ -36,6 +36,7 @@ final class WineContainerManager: ObservableObject {
     // MARK: - macOS Permissions & Demo Mode State
     @Published var microphonePermissionState: MacOSPermissionState = .unknown
     @Published var inputMonitoringPermissionState: MacOSPermissionState = .unknown
+    @Published var isStageManagerEnabled: Bool = false
     @Published var permissionStatusMessage: String? = nil
     @Published var demoModeNextLaunchArmed: Bool = false
 
@@ -1970,6 +1971,9 @@ final class WineContainerManager: ObservableObject {
         default:
             inputMonitoringPermissionState = .unknown
         }
+
+        let wmDefaults = UserDefaults(suiteName: "com.apple.WindowManager")
+        isStageManagerEnabled = wmDefaults?.bool(forKey: "GloballyEnabled") ?? false
     }
 
     private func runTCCReset(service: String) {

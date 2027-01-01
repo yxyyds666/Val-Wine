@@ -270,6 +270,28 @@ struct SettingsSheetView: View {
                                 }
                             )
 
+                            if manager.isStageManagerEnabled {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: "squares.leading.rectangle")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Color(hex: 0xFBBF24))
+                                        .padding(.top, 1)
+                                    Text("检测到系统已开启「台前调度」（Stage Manager）：运行时已启用登录弹窗跟随兼容，如仍遇到输入框分离或窗口跳动，可在控制中心临时关闭台前调度。")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Color(hex: 0xFDE68A).opacity(0.88))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(Color(hex: 0xF59E0B).opacity(0.10))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7)
+                                        .stroke(Color(hex: 0xF59E0B).opacity(0.28), lineWidth: 1)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 7))
+                            }
+
                             if let permNote = manager.permissionStatusMessage {
                                 HStack(spacing: 6) {
                                     Image(systemName: "info.circle.fill")
