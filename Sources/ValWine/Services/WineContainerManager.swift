@@ -1473,39 +1473,122 @@ final class WineContainerManager: ObservableObject {
         }.value
 
         let fm = FileManager.default
+        let syncExts: Set<String> = ["dll", "exe", "sys", "drv", "cpl", "ocx", "acm", "ax"]
         let archMappings: [(srcSubdir: String, dstSubdir: String, driversDstSubdir: String)] = [
             ("lib/wine/aarch64-windows", "windows/system32", "windows/system32/drivers"),
             ("lib/wine/i386-windows", "windows/syswow64", "windows/syswow64/drivers")
         ]
 
+        var syncedCount = 0
+        var createdCount = 0
+        var failedCount = 0
+
         for mapping in archMappings {
             let srcDir = runtime.rootURL.appendingPathComponent(mapping.srcSubdir, isDirectory: true)
             let dstDir = paths.driveCURL.appendingPathComponent(mapping.dstSubdir, isDirectory: true)
             let drvDstDir = paths.driveCURL.appendingPathComponent(mapping.driversDstSubdir, isDirectory: true)
-            guard let items = try? fm.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            try? fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: drvDstDir, withIntermediateDirectories: true)
+            guard let items = try? fm.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {
                 continue
             }
             for srcFile in items {
                 let name = srcFile.lastPathComponent
                 let ext = srcFile.pathExtension.lowercased()
-                let candidateDst = (ext == "sys")
+                guard syncExts.contains(ext) else { continue }
+                if let vals = try? srcFile.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                   vals.isSymbolicLink == true || vals.isRegularFile != true {
+                    continue
+                }
+                let primaryDst = (ext == "sys")
                     ? drvDstDir.appendingPathComponent(name)
                     : dstDir.appendingPathComponent(name)
-                if fm.fileExists(atPath: candidateDst.path) {
-                    try? fm.removeItem(at: candidateDst)
-                    try? fm.copyItem(at: srcFile, to: candidateDst)
+                let targets: [URL] = {
+                    // For i386 .sys files, keep syswow64/<name> updated too if legacy copy exists
+                    if ext == "sys" && mapping.dstSubdir == "windows/syswow64" {
+                        let legacy = dstDir.appendingPathComponent(name)
+                        if fm.fileExists(atPath: legacy.path) {
+                            return [primaryDst, legacy]
+                        }
+                    }
+                    return [primaryDst]
+                }()
+                for dst in targets {
+                    let existed = fm.fileExists(atPath: dst.path)
+                    do {
+                        if existed { try fm.removeItem(at: dst) }
+                        try fm.copyItem(at: srcFile, to: dst)
+                        syncedCount += 1
+                        if !existed { createdCount += 1 }
+                    } catch {
+                        failedCount += 1
+                    }
                 }
             }
         }
 
+        // Also sync active DXMT DLLs into prefix when using DXMT
+        if effectiveGraphicsBackend == .dxmt {
+            let dxmtMappings: [(String, String)] = [
+                ("aarch64-windows", "windows/system32"),
+                ("i386-windows", "windows/syswow64")
+            ]
+            for (sub, winSub) in dxmtMappings {
+                let srcDir = runtime.dxmtDllPath.appendingPathComponent(sub, isDirectory: true)
+                let dstDir = paths.driveCURL.appendingPathComponent(winSub, isDirectory: true)
+                guard let items = try? fm.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: [.isRegularFileKey]) else { continue }
+                for srcFile in items where srcFile.pathExtension.lowercased() == "dll" {
+                    let dst = dstDir.appendingPathComponent(srcFile.lastPathComponent)
+                    try? fm.removeItem(at: dst)
+                    if (try? fm.copyItem(at: srcFile, to: dst)) != nil {
+                        syncedCount += 1
+                    }
+                }
+            }
+        }
+
+        // Remove any stale backup file from older experimental builds
+        try? fm.removeItem(at: paths.driveCURL.appendingPathComponent("windows/system32/xtajit64.dll.fex.bak"))
+
         syncCacheServiceBinary(runtime: runtime)
 
         let logURL = createSessionLogFile(prefix: "runtime-sync")
+        let summaryLine = "[Val-Wine] runtime-sync full-copy synced=\(syncedCount) created=\(createdCount) failed=\(failedCount)\n"
+        try? Data(summaryLine.utf8).write(to: logURL)
         var syncEnv = buildWineEnvironment(runtime: runtime)
         syncEnv["WINEDEBUG"] = "-all"
 
-        try await importRuntimeRootCertIfPresent(runtime: runtime, env: syncEnv, logURL: logURL)
+        // Surgical hardware & Wine baseline registry reset (preserves 100% of game data, services & user login)
+        let resetKeys: [String] = [
+            "HKLM\\BCD00000000",
+            "HKLM\\System\\CurrentControlSet\\Control\\SystemInformation",
+            "HKLM\\System\\CurrentControlSet\\Services\\Disk\\Enum",
+            "HKLM\\System\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001",
+            "HKLM\\System\\CurrentControlSet\\Enum\\DISPLAY",
+            "HKLM\\System\\CurrentControlSet\\Control\\Video"
+        ]
+        for regKey in resetKeys {
+            _ = try? await runProcessAndWait(
+                executable: runtime.wineExecutable,
+                arguments: ["reg", "delete", regKey, "/f"],
+                environment: syncEnv,
+                logURL: logURL,
+                workingDirectory: paths.rootURL
+            )
+        }
+        _ = try? await runProcessAndWait(
+            executable: runtime.wineExecutable,
+            arguments: ["reg", "delete", "HKLM\\Software\\Microsoft\\Cryptography", "/v", "MachineGuid", "/f"],
+            environment: syncEnv,
+            logURL: logURL,
+            workingDirectory: paths.rootURL
+        )
+        if let h = openAppendFileHandle(for: logURL) {
+            h.write(Data("[Val-Wine] hardware/baseline registry reset completed (game & user data preserved)\n".utf8))
+            try? h.close()
+        }
 
+        // Regenerate fresh hardware/BCD/SMBIOS/Disk keys with the newly updated wineboot.exe
         var bootEnv = syncEnv
         bootEnv.removeValue(forKey: "CROSS86_CONFIG")
         let baseOverrides = bootEnv["WINEDLLOVERRIDES"] ?? ""
@@ -1517,6 +1600,13 @@ final class WineContainerManager: ObservableObject {
             logURL: logURL,
             workingDirectory: paths.rootURL
         )
+
+        // Re-apply baseline fonts, Mac driver, SecureBoot, audio & root certificate cleanly
+        try? configureFontsAndOverrides(runtime: runtime, env: syncEnv, logURL: logURL)
+        try await importRuntimeRootCertIfPresent(runtime: runtime, env: syncEnv, logURL: logURL)
+        state.appliedLauncherUIScalePercent = nil
+        saveState()
+
         _ = try? await runProcessAndWait(
             executable: runtime.wineserverExecutable,
             arguments: ["-w"],

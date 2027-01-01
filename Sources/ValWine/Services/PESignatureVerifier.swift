@@ -160,7 +160,8 @@ enum PESignatureVerifier {
         let prefixChecks: [(URL, [String: URL], String)] = [
             (winDir.appendingPathComponent("system32", isDirectory: true), signedAarch64Map, "system32"),
             (winDir.appendingPathComponent("system32/drivers", isDirectory: true), signedAarch64Map, "system32/drivers"),
-            (winDir.appendingPathComponent("syswow64", isDirectory: true), signedI386Map, "syswow64")
+            (winDir.appendingPathComponent("syswow64", isDirectory: true), signedI386Map, "syswow64"),
+            (winDir.appendingPathComponent("syswow64/drivers", isDirectory: true), signedI386Map, "syswow64/drivers")
         ]
 
         var repairedPrefix = 0
