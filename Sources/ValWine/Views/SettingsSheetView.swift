@@ -38,6 +38,7 @@ struct SettingsSheetView: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .disabled(manager.isMigratingStorage)
             }
             .padding(.bottom, 16)
 
@@ -313,7 +314,12 @@ struct SettingsSheetView: View {
                         }
                     }
 
-                    // Section 3: Container Directories & Maintenance
+                    // Section 3: External Storage Location & Migration (Issue #1)
+                    if !manager.isRunningInDemoSession {
+                        storageLocationSection
+                    }
+
+                    // Section 4: Container Directories & Maintenance
                     sectionCard(title: "容器目录与维护", icon: "shippingbox.fill") {
                         VStack(spacing: 10) {
                             HStack(spacing: 8) {
@@ -413,9 +419,11 @@ struct SettingsSheetView: View {
             .frame(maxHeight: 420)
 
             HStack {
-                Text("所有配置保存在 ~/Library/Application Support/Val-Wine/config")
+                Text("当前配置目录：\(manager.paths.configURL.path)")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.white.opacity(0.45))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 Spacer()
                 Button(action: { manager.showSettingsSheet = false }) {
                     Text("完成")
@@ -427,6 +435,7 @@ struct SettingsSheetView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
                 .buttonStyle(.plain)
+                .disabled(manager.isMigratingStorage)
             }
             .padding(.top, 14)
         }
@@ -444,6 +453,181 @@ struct SettingsSheetView: View {
         }
         .onAppear {
             manager.refreshMacOSPermissionStates()
+            manager.refreshStorageUsage()
+        }
+    }
+
+    @ViewBuilder
+    private var storageLocationSection: some View {
+        sectionCard(title: "存储位置与外置硬盘迁移", icon: "externaldrive.fill") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 7) {
+                    Text(manager.paths.storageMode.displayName)
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(manager.isExternalStorageMissing ? Color(hex: 0xFF8A94) : Color(hex: 0x34D399))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background((manager.isExternalStorageMissing ? Color.valRed : Color(hex: 0x34D399)).opacity(0.16))
+                        .clipShape(Capsule())
+
+                    if let vol = manager.currentVolumeInspection {
+                        Text("\(vol.volumeName) · \(vol.formatDisplayName)")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.74))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Color.white.opacity(0.08))
+                            .clipShape(Capsule())
+                    }
+
+                    Spacer()
+
+                    if let usage = manager.storageUsage {
+                        Text("总计 \(StorageMigrationManager.formatBytes(usage.totalBytes))")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.80))
+                    } else if manager.isLoadingStorageUsage {
+                        ProgressView().controlSize(.mini)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(manager.paths.isCustomGames
+                         ? "游戏库 (D: 盘)：\(manager.paths.gamesURL.path)"
+                         : "容器根目录：\(manager.paths.rootURL.path)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if let usage = manager.storageUsage {
+                        Text("游戏本体 \(StorageMigrationManager.formatBytes(usage.gamesBytes)) · 容器系统 \(StorageMigrationManager.formatBytes(usage.prefixBytes)) · 运行时 \(StorageMigrationManager.formatBytes(usage.runtimeBytes))")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.52))
+                    }
+                }
+
+                if manager.isExternalStorageMissing {
+                    HStack(spacing: 8) {
+                        actionButton(title: "重新检测外置盘", icon: "arrow.clockwise", accent: true) {
+                            manager.recheckExternalStorageMount()
+                        }
+                        actionButton(title: "切回本机默认目录", icon: "internaldrive", accent: false) {
+                            manager.fallbackToLocalDefaultStorage()
+                        }
+                        Spacer()
+                    }
+                } else if manager.isMigratingStorage, let prog = manager.storageMigrationProgress {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(prog.phaseTitle)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                            Spacer()
+                            Text("\(Int(prog.fraction * 100))%")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundStyle(Color.valRed)
+                        }
+                        ProgressView(value: prog.fraction, total: 1.0)
+                            .tint(Color.valRed)
+                        HStack {
+                            Text(prog.detail)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.white.opacity(0.60))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button("取消迁移") {
+                                manager.cancelStorageMigration()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(hex: 0xFF8A94))
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.white.opacity(0.05))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                } else {
+                    Toggle(isOn: $manager.deleteOldStorageAfterMigration) {
+                        Text("迁移校验通过后自动删除旧目录释放空间（取消勾选则保留原备份）")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.70))
+                    }
+                    .toggleStyle(.checkbox)
+
+                    if let usage = manager.storageUsage,
+                       usage.gamesBytes < 500_000_000,
+                       usage.prefixBytes > 5_000_000_000 {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color(hex: 0x38BDF8))
+                                .padding(.top, 1)
+                            Text("检测到当前游戏本体安装在容器系统盘（C: 盘，约 \(StorageMigrationManager.formatBytes(usage.prefixBytes))），如需释放这部分空间请点击下方「迁移整套容器 (APFS)」。")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.white.opacity(0.76))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Color(hex: 0x38BDF8).opacity(0.10))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+
+                    Text("整套迁移（约省 100% 空间）需要外置 APFS 盘；手头是 ExFAT 移动硬盘可直接用「仅迁移游戏库 D: 盘」（无需格式化，可省约 90% 空间）。")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.52))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
+                        actionButton(title: "迁移整套容器 (APFS)", icon: "externaldrive.badge.plus", accent: true) {
+                            manager.chooseAndMigrateStorage(mode: .fullContainer)
+                        }
+                        actionButton(title: "仅迁游戏库 D: (支持 ExFAT)", icon: "gamecontroller.fill", accent: false) {
+                            manager.chooseAndMigrateStorage(mode: .gamesOnly)
+                        }
+                        Spacer()
+                    }
+
+                    HStack(spacing: 8) {
+                        actionButton(title: "关联已有外置目录", icon: "link", accent: false) {
+                            manager.chooseAndAttachExistingExternalStorage()
+                        }
+                        if manager.paths.storageMode != .localDefault {
+                            actionButton(title: "迁回本机默认位置", icon: "internaldrive.fill", accent: false) {
+                                manager.migrateBackToLocalDefault()
+                            }
+                        }
+                        Spacer()
+                    }
+                }
+
+                if let okMsg = manager.storageStatusMessage {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(hex: 0x34D399))
+                        Text(okMsg)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.80))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if let errMsg = manager.storageErrorMessage {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(hex: 0xFF8A94))
+                            .padding(.top, 1)
+                        Text(errMsg)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(hex: 0xFFB4BC))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
         }
     }
 

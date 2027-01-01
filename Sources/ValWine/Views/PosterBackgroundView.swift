@@ -48,7 +48,14 @@ struct PosterBackgroundView: View {
         if let resourceURL = Bundle.main.resourceURL {
             searchDirs.append(resourceURL)
         }
-        searchDirs.append(ContainerPaths().rootURL)
+        let activePaths = ContainerPaths()
+        if activePaths.isStorageAccessible {
+            searchDirs.append(activePaths.rootURL)
+        }
+        let defaultRoot = StorageLocationStore.defaultRootURL()
+        if defaultRoot.path != activePaths.rootURL.path {
+            searchDirs.append(defaultRoot)
+        }
 
         let fm = FileManager.default
         for dir in searchDirs {

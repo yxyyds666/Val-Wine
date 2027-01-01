@@ -47,10 +47,20 @@ final class WineContainerManager: ObservableObject {
     @Published var hostAudioDevices: [HostAudioDevice] = []
     @Published var audioStatusMessage: String? = nil
 
-    let paths: ContainerPaths
+    // MARK: - External Storage & Migration State
+    @Published private(set) var paths: ContainerPaths
+    @Published var isExternalStorageMissing: Bool = false
+    @Published var missingExternalPath: String? = nil
+    @Published var currentVolumeInspection: VolumeInspection? = nil
+    @Published var storageUsage: StorageUsageSummary? = nil
+    @Published var isLoadingStorageUsage: Bool = false
+    @Published var isMigratingStorage: Bool = false
+    @Published var storageMigrationProgress: StorageMigrationProgress? = nil
+    @Published var storageStatusMessage: String? = nil
+    @Published var storageErrorMessage: String? = nil
+    @Published var deleteOldStorageAfterMigration: Bool = true
+
     private let runtimeUpdater = RuntimeUpdater()
-    private nonisolated let exitPrefixPath: String
-    private nonisolated let exitStateURL: URL
     private nonisolated let exitIsDemo: Bool
 
     private var timer: Timer?
@@ -62,6 +72,7 @@ final class WineContainerManager: ObservableObject {
     private var installTask: Task<Void, Never>?
     private var updateTask: Task<Void, Never>?
     private var launcherUpdateTask: Task<Void, Never>?
+    private var storageMigrationTask: Task<Void, Never>?
     private var installerProcess: Process?
     private var manualInstallFinished: Bool = false
 
@@ -74,13 +85,24 @@ final class WineContainerManager: ObservableObject {
         }
         let resolvedPaths = ContainerPaths(isDemoSession: enterDemo)
         self.paths = resolvedPaths
-        self.exitPrefixPath = resolvedPaths.prefixURL.path
-        self.exitStateURL = resolvedPaths.stateURL
         self.exitIsDemo = enterDemo
+        self.demoModeNextLaunchArmed = DemoModePreferences.isNextLaunchDemoArmed
+
+        if !resolvedPaths.isStorageAccessible {
+            self.state = ContainerState()
+            self.isExternalStorageMissing = true
+            self.missingExternalPath = resolvedPaths.activeExternalPath
+            self.phase = .ready
+            self.errorMessage = "外置存储未连接：\(resolvedPaths.activeExternalPath ?? "")，请插好硬盘后点击「重新检测」"
+            refreshMacOSPermissionStates()
+            return
+        }
 
         let loaded = Self.loadState(from: resolvedPaths.stateURL)
         self.state = loaded
-        self.demoModeNextLaunchArmed = DemoModePreferences.isNextLaunchDemoArmed
+        self.currentVolumeInspection = StorageMigrationManager.inspectVolume(
+            for: resolvedPaths.isCustomGames ? resolvedPaths.gamesURL : resolvedPaths.rootURL
+        )
         _ = RuntimeResolver.materializeManagedFexRuntimeIfNeeded(paths: resolvedPaths)
         self.runtimeInfo = RuntimeResolver.resolve(
             paths: resolvedPaths,
@@ -214,6 +236,7 @@ final class WineContainerManager: ObservableObject {
     }
 
     func saveState() {
+        guard !isExternalStorageMissing else { return }
         do {
             try FileManager.default.createDirectory(at: paths.configURL, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
@@ -615,20 +638,24 @@ final class WineContainerManager: ObservableObject {
     }
 
     private func ensureGameDriveMapping() throws {
+        guard !isExternalStorageMissing else { return }
         let fm = FileManager.default
         try fm.createDirectory(at: paths.gamesURL, withIntermediateDirectories: true)
         try fm.createDirectory(at: paths.gamesURL.appendingPathComponent("VALORANT", isDirectory: true), withIntermediateDirectories: true)
         try fm.createDirectory(at: paths.dosdevicesURL, withIntermediateDirectories: true)
 
+        let expectedTarget = paths.isCustomGames
+            ? paths.gamesURL.standardizedFileURL.path
+            : "../../games"
         let driveD = paths.dosdevicesURL.appendingPathComponent("d:")
         if fm.fileExists(atPath: driveD.path) || (try? fm.attributesOfItem(atPath: driveD.path)) != nil {
             let currentTarget = try? fm.destinationOfSymbolicLink(atPath: driveD.path)
-            if currentTarget != "../../games" {
+            if currentTarget != expectedTarget {
                 try? fm.removeItem(at: driveD)
-                try fm.createSymbolicLink(atPath: driveD.path, withDestinationPath: "../../games")
+                try fm.createSymbolicLink(atPath: driveD.path, withDestinationPath: expectedTarget)
             }
         } else {
-            try fm.createSymbolicLink(atPath: driveD.path, withDestinationPath: "../../games")
+            try fm.createSymbolicLink(atPath: driveD.path, withDestinationPath: expectedTarget)
         }
     }
 
@@ -912,6 +939,14 @@ final class WineContainerManager: ObservableObject {
     func installFromDroppedExecutable(_ fileURL: URL) {
         errorMessage = nil
         needsManualLauncherPick = false
+        guard !isExternalStorageMissing else {
+            errorMessage = "外置存储未连接：\(missingExternalPath ?? "")，请插好硬盘后再安装。"
+            return
+        }
+        guard !isMigratingStorage else {
+            errorMessage = "正在迁移存储位置，请等待迁移完成后再安装。"
+            return
+        }
 
         let ext = fileURL.pathExtension.lowercased()
         guard ext == "exe" || ext == "msi" else {
@@ -929,7 +964,7 @@ final class WineContainerManager: ObservableObject {
         installTask?.cancel()
         installTask = Task {
             do {
-                phase = .installing(progress: 0.1, message: "正在创建独立容器目录 ~/Library/Application Support/Val-Wine ...")
+                phase = .installing(progress: 0.1, message: "正在创建独立容器目录 \(paths.rootURL.path) ...")
                 try ensureIndependentContainerLayout()
 
                 let logURL = createSessionLogFile(prefix: "install")
@@ -1270,6 +1305,14 @@ final class WineContainerManager: ObservableObject {
     // MARK: - Launch & Stop Game
 
     func toggleGame() {
+        guard !isExternalStorageMissing else {
+            errorMessage = "外置存储未连接：\(missingExternalPath ?? "")，请先插好硬盘并点击「重新检测」"
+            return
+        }
+        guard !isMigratingStorage else {
+            statusBannerMessage = "正在迁移存储位置，请等待迁移完成..."
+            return
+        }
         switch phase {
         case .ready:
             preLaunchCheckAndStartGame()
@@ -1579,6 +1622,14 @@ final class WineContainerManager: ObservableObject {
 
     func startRuntimeUpdate() {
         guard !isUpdatingRuntime else { return }
+        guard !isExternalStorageMissing else {
+            updateErrorMessage = "外置存储未连接：\(missingExternalPath ?? "")，请插好硬盘后再更新运行时。"
+            return
+        }
+        guard !isMigratingStorage else {
+            updateErrorMessage = "正在迁移存储位置，请等待迁移完成后再更新运行时。"
+            return
+        }
         guard !phase.isRunningOrTransitioning else {
             updateErrorMessage = "请先关闭正在运行的游戏或官方启动器，再更新运行时。"
             return
@@ -2135,7 +2186,8 @@ final class WineContainerManager: ObservableObject {
     /// Synchronous cleanup for applicationWillTerminate
     nonisolated func cleanupOnAppExitSync() {
         let exitPaths = ContainerPaths(isDemoSession: exitIsDemo)
-        let loaded = Self.loadStateSync(from: exitStateURL)
+        guard exitPaths.isStorageAccessible else { return }
+        let loaded = Self.loadStateSync(from: exitPaths.stateURL)
         let runtime = RuntimeResolver.resolve(
             paths: exitPaths,
             customPath: loaded.customRuntimePath,
@@ -2144,7 +2196,7 @@ final class WineContainerManager: ObservableObject {
             translationEngine: loaded.translationEngine,
             fexRuntimePath: loaded.fexRuntimePath
         )
-        Self.killContainerProcessesSync(runtime: runtime, prefixPath: exitPrefixPath)
+        Self.killContainerProcessesSync(runtime: runtime, prefixPath: exitPaths.prefixURL.path)
     }
 
     nonisolated private static func loadStateSync(from url: URL) -> ContainerState {
@@ -3017,18 +3069,265 @@ final class WineContainerManager: ObservableObject {
     }
 
     func openPrefixDirectory() {
+        guard !isExternalStorageMissing else {
+            statusBannerMessage = "外置存储未连接，无法打开容器目录"
+            return
+        }
         try? ensureIndependentContainerLayout()
         NSWorkspace.shared.open(paths.prefixURL)
     }
 
     func openConfigDirectory() {
+        guard !isExternalStorageMissing else {
+            statusBannerMessage = "外置存储未连接，无法打开配置目录"
+            return
+        }
         try? ensureIndependentContainerLayout()
         NSWorkspace.shared.open(paths.configURL)
     }
 
     func openLogsDirectory() {
+        guard !isExternalStorageMissing else {
+            statusBannerMessage = "外置存储未连接，无法打开日志目录"
+            return
+        }
         try? ensureIndependentContainerLayout()
         NSWorkspace.shared.open(paths.logsURL)
+    }
+
+    // MARK: - External Storage Location, Migration & Attach (Issue #1)
+
+    func refreshStorageUsage() {
+        guard !isExternalStorageMissing else {
+            storageUsage = nil
+            currentVolumeInspection = nil
+            return
+        }
+        let currentPaths = self.paths
+        currentVolumeInspection = StorageMigrationManager.inspectVolume(
+            for: currentPaths.isCustomGames ? currentPaths.gamesURL : currentPaths.rootURL
+        )
+        guard !isLoadingStorageUsage else { return }
+        isLoadingStorageUsage = true
+        Task.detached(priority: .utility) {
+            let summary = StorageMigrationManager.computeUsageSummary(paths: currentPaths)
+            await MainActor.run { [weak self] in
+                self?.storageUsage = summary
+                self?.isLoadingStorageUsage = false
+            }
+        }
+    }
+
+    func recheckExternalStorageMount() {
+        let resolved = ContainerPaths(isDemoSession: paths.isDemoSession)
+        if resolved.isStorageAccessible {
+            rebindStoragePaths(resolved, oldPaths: nil, banner: "已重新检测到外置存储：\(resolved.activeExternalPath ?? resolved.rootURL.path)")
+        } else {
+            isExternalStorageMissing = true
+            missingExternalPath = resolved.activeExternalPath
+            errorMessage = "仍未检测到外置存储：\(resolved.activeExternalPath ?? "")，请确认硬盘已插稳并在访达中可见"
+        }
+    }
+
+    func fallbackToLocalDefaultStorage() {
+        guard !isMigratingStorage, !phase.isRunningOrTransitioning else { return }
+        StorageLocationStore.save(StorageLocationConfig())
+        let localPaths = ContainerPaths(isDemoSession: paths.isDemoSession)
+        rebindStoragePaths(localPaths, oldPaths: nil, banner: "已切回本机默认存储目录：\(localPaths.rootURL.path)")
+    }
+
+    func chooseAndMigrateStorage(mode: StorageMigrationMode) {
+        guard !isRunningInDemoSession else {
+            storageErrorMessage = "演示模式下不支持迁移存储位置，请先退出演示模式。"
+            return
+        }
+        guard !isMigratingStorage, !isUpdatingRuntime, !isUpdatingLauncher else {
+            storageErrorMessage = "当前已有迁移或更新任务在运行，请等待完成。"
+            return
+        }
+        guard !phase.isRunningOrTransitioning else {
+            storageErrorMessage = "请先关闭正在运行的游戏或官方启动器，再迁移存储位置。"
+            return
+        }
+        guard !isExternalStorageMissing else {
+            storageErrorMessage = "当前外置存储未连接，无法执行迁移；请先插好硬盘或切回本地目录。"
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.title = mode == .fullContainer
+            ? "选择外置 APFS 硬盘上的目标文件夹（将在其中创建 Val-Wine 目录）"
+            : "选择外置盘目标文件夹（将在其中创建 Val-Wine-Games，支持 APFS / ExFAT）"
+        panel.prompt = "选择迁移位置"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        let volumesURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+        if FileManager.default.fileExists(atPath: volumesURL.path) {
+            panel.directoryURL = volumesURL
+        }
+        guard panel.runModal() == .OK, let pickedParent = panel.url else { return }
+
+        let targetDir = StorageMigrationManager.resolveTargetDirectory(parentURL: pickedParent, mode: mode)
+        startStorageMigration(to: targetDir, mode: mode)
+    }
+
+    func migrateBackToLocalDefault() {
+        guard !isRunningInDemoSession else { return }
+        guard paths.storageMode != .localDefault else {
+            storageStatusMessage = "当前已经在本机默认位置，无需迁回。"
+            return
+        }
+        guard !isMigratingStorage, !isUpdatingRuntime, !isUpdatingLauncher, !phase.isRunningOrTransitioning else {
+            storageErrorMessage = "请先关闭游戏并等待更新结束后再迁回本地。"
+            return
+        }
+        guard !isExternalStorageMissing else {
+            storageErrorMessage = "外置存储未连接，无法复制迁回；若仅需直接切回本地目录请点击「切回本地默认目录」。"
+            return
+        }
+
+        let mode: StorageMigrationMode = paths.isCustomGames ? .gamesOnly : .fullContainer
+        let targetDir = (mode == .gamesOnly)
+            ? StorageLocationStore.defaultRootURL().appendingPathComponent("games", isDirectory: true)
+            : StorageLocationStore.defaultRootURL()
+        startStorageMigration(to: targetDir, mode: mode)
+    }
+
+    func chooseAndAttachExistingExternalStorage() {
+        guard !isRunningInDemoSession else {
+            storageErrorMessage = "演示模式下不支持关联外置目录。"
+            return
+        }
+        guard !isMigratingStorage, !isUpdatingRuntime, !phase.isRunningOrTransitioning else {
+            storageErrorMessage = "请先关闭游戏或等待当前任务完成。"
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.title = "选择外置盘中已有的 Val-Wine 容器目录或游戏库目录（免拷贝直接关联）"
+        panel.prompt = "直接关联"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        let volumesURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+        if FileManager.default.fileExists(atPath: volumesURL.path) {
+            panel.directoryURL = volumesURL
+        }
+        guard panel.runModal() == .OK, let picked = panel.url else { return }
+
+        storageErrorMessage = nil
+        storageStatusMessage = nil
+        do {
+            let inspection = try StorageMigrationManager.inspectExistingDirectory(at: picked)
+            let oldPaths = self.paths
+            let newCfg: StorageLocationConfig = (inspection.detectedMode == .fullContainer)
+                ? StorageLocationConfig(customRootPath: inspection.targetURL.path, customGamesPath: nil)
+                : StorageLocationConfig(customRootPath: nil, customGamesPath: inspection.targetURL.path)
+            StorageLocationStore.save(newCfg)
+            let updatedPaths = ContainerPaths(isDemoSession: false, storageConfig: newCfg)
+            rebindStoragePaths(updatedPaths, oldPaths: oldPaths, banner: "已直接关联外置目录：\(inspection.summaryText)")
+            storageStatusMessage = "\(inspection.summaryText)，已切换至 \(inspection.targetURL.path)"
+        } catch {
+            storageErrorMessage = error.localizedDescription
+        }
+    }
+
+    func cancelStorageMigration() {
+        storageMigrationTask?.cancel()
+        storageMigrationTask = nil
+    }
+
+    private func startStorageMigration(to targetURL: URL, mode: StorageMigrationMode) {
+        storageErrorMessage = nil
+        storageStatusMessage = nil
+        isMigratingStorage = true
+        storageMigrationProgress = StorageMigrationProgress(
+            fraction: 0.01,
+            phaseTitle: "正在安全关闭容器进程并校验目标磁盘...",
+            detail: targetURL.path,
+            copiedBytes: 0,
+            totalBytes: 0
+        )
+
+        let oldPaths = self.paths
+        let activeRuntime = self.runtimeInfo
+        let deleteOld = self.deleteOldStorageAfterMigration
+
+        storageMigrationTask?.cancel()
+        storageMigrationTask = Task { [weak self] in
+            guard let self else { return }
+            // 1. Cleanly stop any stray Wine processes before touching files
+            await Task.detached {
+                Self.killContainerProcessesSync(runtime: activeRuntime, prefixPath: oldPaths.prefixURL.path)
+            }.value
+
+            do {
+                let newCfg = try await StorageMigrationManager.migrate(
+                    currentPaths: oldPaths,
+                    targetURL: targetURL,
+                    mode: mode,
+                    deleteSourceAfterSuccess: deleteOld
+                ) { [weak self] prog in
+                    Task { @MainActor [weak self] in
+                        self?.storageMigrationProgress = prog
+                    }
+                }
+
+                let newPaths = ContainerPaths(isDemoSession: false, storageConfig: newCfg)
+                self.rebindStoragePaths(
+                    newPaths,
+                    oldPaths: oldPaths,
+                    banner: "已完成\(mode.displayName)：\(targetURL.path)"
+                )
+                self.isMigratingStorage = false
+                self.storageMigrationProgress = nil
+                self.storageStatusMessage = deleteOld
+                    ? "迁移完成并已自动清理旧目录，当前使用：\(targetURL.path)"
+                    : "迁移完成（已保留原目录备份），当前使用：\(targetURL.path)"
+            } catch {
+                self.isMigratingStorage = false
+                self.storageMigrationProgress = nil
+                self.storageErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func rebindStoragePaths(_ newPaths: ContainerPaths, oldPaths: ContainerPaths?, banner: String) {
+        self.paths = newPaths
+        self.isExternalStorageMissing = !newPaths.isStorageAccessible
+        self.missingExternalPath = isExternalStorageMissing ? newPaths.activeExternalPath : nil
+        self.errorMessage = nil
+
+        guard !isExternalStorageMissing else { return }
+
+        var loaded = Self.loadState(from: newPaths.stateURL)
+        if let oldPaths, let lp = loaded.launcherPath {
+            let oldRootPrefix = oldPaths.rootURL.standardizedFileURL.path + "/"
+            let oldGamesPrefix = oldPaths.gamesURL.standardizedFileURL.path + "/"
+            if lp.hasPrefix(oldGamesPrefix) {
+                let rel = String(lp.dropFirst(oldGamesPrefix.count))
+                loaded.launcherPath = "D:/\(rel)"
+            } else if lp.hasPrefix(oldRootPrefix) {
+                let rel = String(lp.dropFirst(oldRootPrefix.count))
+                loaded.launcherPath = newPaths.rootURL.appendingPathComponent(rel).path
+            }
+        }
+        self.state = loaded
+        saveState()
+
+        _ = RuntimeResolver.materializeManagedFexRuntimeIfNeeded(paths: newPaths)
+        self.runtimeInfo = resolveActiveRuntime()
+        self.localRuntimeVersion = RuntimeUpdater.readLocalVersion(paths: newPaths)?.version ?? loaded.installedRuntimeVersion
+        try? ensureGameDriveMapping()
+        syncGraphicsBackendIntoPrefix()
+        if let rt = runtimeInfo {
+            syncTranslationBackendIntoPrefix(runtime: rt)
+        }
+        refreshInitialPhase()
+        refreshStorageUsage()
+        statusBannerMessage = banner
     }
 
     func refreshHardwarePassthroughReport() {

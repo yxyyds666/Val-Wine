@@ -191,11 +191,145 @@ enum DemoModePreferences {
     }
 }
 
+/// Persisted external storage routing (kept at fixed local AppSupport so the launcher can locate moved containers)
+enum StorageLocationMode: String, Equatable {
+    case localDefault
+    case externalFullContainer
+    case externalGamesOnly
+
+    var displayName: String {
+        switch self {
+        case .localDefault: return "本机默认位置"
+        case .externalFullContainer: return "外置整套容器"
+        case .externalGamesOnly: return "外置游戏库 (D: 盘)"
+        }
+    }
+}
+
+struct StorageLocationConfig: Codable, Equatable {
+    /// Custom root directory for the entire Val-Wine container (Mode 1: APFS/HFS+ required)
+    var customRootPath: String? = nil
+    /// Custom directory for games/ (D: drive only, Mode 2: APFS/HFS+/ExFAT supported)
+    var customGamesPath: String? = nil
+
+    var mode: StorageLocationMode {
+        if let root = customRootPath, !root.isEmpty {
+            return .externalFullContainer
+        }
+        if let games = customGamesPath, !games.isEmpty {
+            return .externalGamesOnly
+        }
+        return .localDefault
+    }
+
+    var activeExternalPath: String? {
+        if let root = customRootPath, !root.isEmpty { return root }
+        if let games = customGamesPath, !games.isEmpty { return games }
+        return nil
+    }
+}
+
+enum StorageLocationStore {
+    private static let customRootDefaultsKey = "ValWine.storage.customRootPath"
+    private static let customGamesDefaultsKey = "ValWine.storage.customGamesPath"
+
+    static func defaultRootURL(fileManager: FileManager = .default) -> URL {
+        ContainerPaths.appSupportBaseURL(fileManager: fileManager)
+            .appendingPathComponent("Val-Wine", isDirectory: true)
+    }
+
+    static func pointerFileURL(fileManager: FileManager = .default) -> URL {
+        defaultRootURL(fileManager: fileManager)
+            .appendingPathComponent("storage.json", isDirectory: false)
+    }
+
+    static func load(fileManager: FileManager = .default) -> StorageLocationConfig {
+        let pointerURL = pointerFileURL(fileManager: fileManager)
+        if let data = try? Data(contentsOf: pointerURL),
+           let decoded = try? JSONDecoder().decode(StorageLocationConfig.self, from: data) {
+            return normalized(decoded)
+        }
+        let ud = UserDefaults.standard
+        let root = ud.string(forKey: customRootDefaultsKey)
+        let games = ud.string(forKey: customGamesDefaultsKey)
+        return normalized(StorageLocationConfig(customRootPath: root, customGamesPath: games))
+    }
+
+    static func save(_ config: StorageLocationConfig, fileManager: FileManager = .default) {
+        let clean = normalized(config)
+        let ud = UserDefaults.standard
+        if let r = clean.customRootPath {
+            ud.set(r, forKey: customRootDefaultsKey)
+        } else {
+            ud.removeObject(forKey: customRootDefaultsKey)
+        }
+        if let g = clean.customGamesPath {
+            ud.set(g, forKey: customGamesDefaultsKey)
+        } else {
+            ud.removeObject(forKey: customGamesDefaultsKey)
+        }
+        ud.synchronize()
+
+        let baseDir = defaultRootURL(fileManager: fileManager)
+        let pointerURL = pointerFileURL(fileManager: fileManager)
+        try? fileManager.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(clean) {
+            try? data.write(to: pointerURL, options: .atomic)
+        }
+    }
+
+    private static func normalized(_ raw: StorageLocationConfig) -> StorageLocationConfig {
+        let defRoot = defaultRootURL().standardizedFileURL.path
+        let defGames = defaultRootURL().appendingPathComponent("games", isDirectory: true).standardizedFileURL.path
+
+        if let r = raw.customRootPath?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty {
+            let std = URL(fileURLWithPath: r, isDirectory: true).standardizedFileURL.path
+            if std != defRoot {
+                return StorageLocationConfig(customRootPath: std, customGamesPath: nil)
+            }
+        }
+        if let g = raw.customGamesPath?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
+            let std = URL(fileURLWithPath: g, isDirectory: true).standardizedFileURL.path
+            if std != defGames {
+                return StorageLocationConfig(customRootPath: nil, customGamesPath: std)
+            }
+        }
+        return StorageLocationConfig()
+    }
+
+    /// Checks whether a configured external path is truly mounted and accessible.
+    /// For /Volumes/<Vol>/..., verifies <Vol> is a real mounted volume (distinct st_dev from "/")
+    /// so we NEVER accidentally create a fake stub directory under /Volumes/ when unplugged.
+    static func isPathAccessibleOnMountedVolume(_ path: String, fileManager: FileManager = .default) -> Bool {
+        let stdPath = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
+        if stdPath.hasPrefix("/Volumes/") {
+            let rest = stdPath.dropFirst("/Volumes/".count)
+            guard let volName = rest.split(separator: "/").first, !volName.isEmpty else {
+                return false
+            }
+            let mountPoint = "/Volumes/\(volName)"
+            var rootStat = stat()
+            var volStat = stat()
+            guard stat("/", &rootStat) == 0,
+                  stat(mountPoint, &volStat) == 0,
+                  volStat.st_dev != rootStat.st_dev else {
+                return false
+            }
+        }
+        var isDir: ObjCBool = false
+        return fileManager.fileExists(atPath: stdPath, isDirectory: &isDir) && isDir.boolValue
+    }
+}
+
 /// Canonical paths for the completely isolated Val-Wine container
 struct ContainerPaths {
     static let officialDownloadURL = URL(string: "https://val.qq.com/download.html")!
 
     let isDemoSession: Bool
+    let storageMode: StorageLocationMode
+    let activeExternalPath: String?
     let rootURL: URL
     let managedRuntimeURL: URL
     let backendsURL: URL
@@ -220,16 +354,42 @@ struct ContainerPaths {
         appSupportBaseURL(fileManager: fileManager).appendingPathComponent("Val-Wine-Demo", isDirectory: true)
     }
 
-    init(isDemoSession: Bool = false, fileManager: FileManager = .default) {
+    init(
+        isDemoSession: Bool = false,
+        storageConfig: StorageLocationConfig? = nil,
+        fileManager: FileManager = .default
+    ) {
         self.isDemoSession = isDemoSession
         let appSupport = Self.appSupportBaseURL(fileManager: fileManager)
-        let folderName = isDemoSession ? "Val-Wine-Demo" : "Val-Wine"
-        self.rootURL = appSupport.appendingPathComponent(folderName, isDirectory: true)
+        let defaultRoot = appSupport.appendingPathComponent(isDemoSession ? "Val-Wine-Demo" : "Val-Wine", isDirectory: true)
+
+        if isDemoSession {
+            self.storageMode = .localDefault
+            self.activeExternalPath = nil
+            self.rootURL = defaultRoot
+            self.gamesURL = defaultRoot.appendingPathComponent("games", isDirectory: true)
+        } else {
+            let cfg = storageConfig ?? StorageLocationStore.load(fileManager: fileManager)
+            self.storageMode = cfg.mode
+            self.activeExternalPath = cfg.activeExternalPath
+            switch cfg.mode {
+            case .externalFullContainer:
+                let customRoot = URL(fileURLWithPath: cfg.customRootPath!, isDirectory: true)
+                self.rootURL = customRoot
+                self.gamesURL = customRoot.appendingPathComponent("games", isDirectory: true)
+            case .externalGamesOnly:
+                self.rootURL = defaultRoot
+                self.gamesURL = URL(fileURLWithPath: cfg.customGamesPath!, isDirectory: true)
+            case .localDefault:
+                self.rootURL = defaultRoot
+                self.gamesURL = defaultRoot.appendingPathComponent("games", isDirectory: true)
+            }
+        }
+
         self.managedRuntimeURL = rootURL.appendingPathComponent("runtime", isDirectory: true)
         self.backendsURL = rootURL.appendingPathComponent("backends", isDirectory: true)
         self.molten3DBackendURL = backendsURL.appendingPathComponent("molten3d", isDirectory: true)
         self.prefixURL = rootURL.appendingPathComponent("prefix", isDirectory: true)
-        self.gamesURL = rootURL.appendingPathComponent("games", isDirectory: true)
         self.configURL = rootURL.appendingPathComponent("config", isDirectory: true)
         self.logsURL = rootURL.appendingPathComponent("logs", isDirectory: true)
         self.cacheURL = rootURL.appendingPathComponent("cache", isDirectory: true)
@@ -238,6 +398,19 @@ struct ContainerPaths {
         self.cross86ConfigURL = configURL.appendingPathComponent("cross86-config.json", isDirectory: false)
         self.dxmtConfigURL = configURL.appendingPathComponent("dxmt.conf", isDirectory: false)
         self.stateURL = configURL.appendingPathComponent("state.json", isDirectory: false)
+    }
+
+    var isCustomRoot: Bool {
+        storageMode == .externalFullContainer
+    }
+
+    var isCustomGames: Bool {
+        storageMode == .externalGamesOnly
+    }
+
+    var isStorageAccessible: Bool {
+        guard !isDemoSession, let ext = activeExternalPath else { return true }
+        return StorageLocationStore.isPathAccessibleOnMountedVolume(ext)
     }
 
     var managedFexRuntimeURL: URL {

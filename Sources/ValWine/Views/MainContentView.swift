@@ -15,6 +15,8 @@ struct MainContentView: View {
             || (manager.phase == .preflight && manager.preflightState.isBusy)
             || manager.phase == .launching
             || manager.phase == .stopping
+            || manager.isExternalStorageMissing
+            || manager.isMigratingStorage
     }
 
     var body: some View {
@@ -53,6 +55,7 @@ struct MainContentView: View {
         }
         .sheet(isPresented: $manager.showSettingsSheet) {
             SettingsSheetView(manager: manager)
+                .interactiveDismissDisabled(manager.isMigratingStorage)
         }
         .sheet(isPresented: $manager.showCommunitySheet) {
             CommunityGroupSheetView(manager: manager)
@@ -126,7 +129,39 @@ struct MainContentView: View {
                                 .truncationMode(.tail)
                         }
 
-                        if manager.isStageManagerEnabled && manager.errorMessage == nil {
+                        if manager.isExternalStorageMissing {
+                            HStack(spacing: 8) {
+                                Image(systemName: "externaldrive.badge.xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Color(hex: 0xFF8A94))
+                                Text("外置存储未连接：\(manager.missingExternalPath ?? "")")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Color(hex: 0xFFB4BC))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Button("重新检测") {
+                                    manager.recheckExternalStorageMount()
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.valRed)
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                Button("切回本地") {
+                                    manager.fallbackToLocalDefaultStorage()
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.84))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                            }
+                            .padding(.top, 2)
+                        } else if manager.isStageManagerEnabled && manager.errorMessage == nil {
                             HStack(spacing: 5) {
                                 Image(systemName: "squares.leading.rectangle")
                                     .font(.system(size: 10))
@@ -734,6 +769,12 @@ struct MainContentView: View {
     }
 
     private var ctaLabel: String {
+        if manager.isExternalStorageMissing {
+            return "外置盘未连接"
+        }
+        if manager.isMigratingStorage {
+            return "正在迁移中"
+        }
         switch manager.phase {
         case .checkingVersion:
             return "版本自检中"
