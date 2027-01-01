@@ -35,14 +35,43 @@ enum MacOSPermissionState: Equatable {
     }
 }
 
+enum TranslationEngine: String, Codable, CaseIterable, Equatable {
+    case cross86 = "cross86"
+    case fex = "fex"
+
+    var displayName: String {
+        switch self {
+        case .cross86: return "Cross86"
+        case .fex: return "FEX"
+        }
+    }
+
+    var shortSubtitle: String {
+        switch self {
+        case .cross86: return "默认 · ARM64EC JIT"
+        case .fex: return "Malt-Fex · ARM64EC"
+        }
+    }
+}
+
 enum GraphicsBackend: String, Codable, CaseIterable, Equatable {
     case dxmt = "dxmt"
+    case maltDxmt = "malt-dxmt"
     case molten3d = "molten3d"
 
     var displayName: String {
         switch self {
         case .dxmt: return "DXMT"
+        case .maltDxmt: return "Malt-DXMT"
         case .molten3d: return "Molten3D"
+        }
+    }
+
+    var shortSubtitle: String {
+        switch self {
+        case .dxmt: return "原版 v0.81"
+        case .maltDxmt: return "竞技低帧优化"
+        case .molten3d: return "实验"
         }
     }
 }
@@ -61,8 +90,14 @@ struct ContainerState: Codable, Equatable {
     var customRuntimePath: String? = nil
     /// Local developer runtime directory (only active when developerMode == true; shares prefix & game data)
     var devRuntimePath: String? = nil
-    /// Graphics translation backend (switchable directly in Settings; defaults to DXMT)
-    var graphicsBackend: GraphicsBackend = .dxmt
+    /// Translation layer engine (Cross86 or FEX; FEX uses isolated runtime-val-wine-fex with its own ntdll.so)
+    var translationEngine: TranslationEngine = .cross86
+    /// Optional explicit FEX runtime directory (auto-discovers sibling runtime-val-wine-fex when nil)
+    var fexRuntimePath: String? = nil
+    /// Graphics translation backend (switchable directly in Settings; defaults to Malt-DXMT)
+    var graphicsBackend: GraphicsBackend = .maltDxmt
+    /// Prefer main-queue Direct-to-Display scanout on Malt-DXMT (Metal HUD Direct; false = R3 competitive mailbox)
+    var maltDxmtDirectPresent: Bool = true
     /// Optional custom Molten3D backend directory (defaults to built-in runtime/lib/gfx-molten3d or backends/molten3d)
     var customMolten3DPath: String? = nil
     var installedRuntimeVersion: String? = nil
@@ -71,6 +106,8 @@ struct ContainerState: Codable, Equatable {
     /// Windows DPI scaling percentage for the official game launcher & installer (100, 125, 150, 175, 200)
     var launcherUIScalePercent: Int = 150
     var appliedLauncherUIScalePercent: Int? = nil
+    /// Explicit list of macOS CoreAudio device UIDs mounted into the container (nil = physical devices only)
+    var allowedAudioDeviceUIDs: [String]? = nil
 
     init() {}
 
@@ -86,7 +123,10 @@ struct ContainerState: Codable, Equatable {
         lastLaunchedAt = try c.decodeIfPresent(Date.self, forKey: .lastLaunchedAt)
         customRuntimePath = try c.decodeIfPresent(String.self, forKey: .customRuntimePath)
         devRuntimePath = try c.decodeIfPresent(String.self, forKey: .devRuntimePath)
-        graphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .dxmt
+        translationEngine = try c.decodeIfPresent(TranslationEngine.self, forKey: .translationEngine) ?? .cross86
+        fexRuntimePath = try c.decodeIfPresent(String.self, forKey: .fexRuntimePath)
+        graphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .maltDxmt
+        maltDxmtDirectPresent = try c.decodeIfPresent(Bool.self, forKey: .maltDxmtDirectPresent) ?? true
         customMolten3DPath = try c.decodeIfPresent(String.self, forKey: .customMolten3DPath)
         installedRuntimeVersion = try c.decodeIfPresent(String.self, forKey: .installedRuntimeVersion)
         runtimeUpdateBaseURL = try c.decodeIfPresent(String.self, forKey: .runtimeUpdateBaseURL)
@@ -94,6 +134,7 @@ struct ContainerState: Codable, Equatable {
         let decodedScale = try c.decodeIfPresent(Int.self, forKey: .launcherUIScalePercent) ?? 150
         launcherUIScalePercent = [100, 125, 150, 175, 200].contains(decodedScale) ? decodedScale : 150
         appliedLauncherUIScalePercent = try c.decodeIfPresent(Int.self, forKey: .appliedLauncherUIScalePercent)
+        allowedAudioDeviceUIDs = try c.decodeIfPresent([String].self, forKey: .allowedAudioDeviceUIDs)
     }
 }
 
@@ -199,6 +240,10 @@ struct ContainerPaths {
         self.stateURL = configURL.appendingPathComponent("state.json", isDirectory: false)
     }
 
+    var managedFexRuntimeURL: URL {
+        rootURL.appendingPathComponent("runtime-fex", isDirectory: true)
+    }
+
     var runtimeVersionURL: URL {
         managedRuntimeURL.appendingPathComponent("version.json", isDirectory: false)
     }
@@ -229,6 +274,25 @@ struct WineRuntimeInfo: Equatable {
 
     var libURL: URL { rootURL.appendingPathComponent("lib", isDirectory: true) }
     var dxmtDllPath: URL { libURL.appendingPathComponent("gfx-dxmt", isDirectory: true) }
+    var officialDxmtDllPath: URL { libURL.appendingPathComponent("gfx-dxmt-official", isDirectory: true) }
+    var maltDxmtDllPath: URL {
+        let dedicated = libURL.appendingPathComponent("gfx-malt-dxmt", isDirectory: true)
+        if FileManager.default.fileExists(atPath: dedicated.appendingPathComponent("aarch64-windows/d3d11.dll").path) {
+            return dedicated
+        }
+        return dxmtDllPath
+    }
+    func activeDxmtDirectory(for backend: GraphicsBackend) -> URL {
+        switch backend {
+        case .dxmt:
+            if FileManager.default.fileExists(atPath: officialDxmtDllPath.appendingPathComponent("aarch64-windows/d3d11.dll").path) {
+                return officialDxmtDllPath
+            }
+            return maltDxmtDllPath
+        case .maltDxmt, .molten3d:
+            return maltDxmtDllPath
+        }
+    }
     var molten3DDllPath: URL { libURL.appendingPathComponent("gfx-molten3d", isDirectory: true) }
     var vulkanICDURL: URL { rootURL.appendingPathComponent("share/vulkan/icd.d/MoltenVK_icd.json", isDirectory: false) }
     var preflightExecutable: URL { rootURL.appendingPathComponent("share/val-wine/valwine_preflight.exe", isDirectory: false) }
@@ -242,12 +306,193 @@ enum RuntimeResolver {
         return fm.isExecutableFile(atPath: wine.path) && fm.isExecutableFile(atPath: wineserver.path)
     }
 
+    /// Strict validation ensuring a FEX runtime directory ships FEX translator DLLs (never Cross86 ntdll.so)
+    static func isValidFexRuntimeDirectory(_ dir: URL) -> Bool {
+        guard isValidRuntimeDirectory(dir) else { return false }
+        let fm = FileManager.default
+        let xtajit64 = dir.appendingPathComponent("lib/wine/aarch64-windows/xtajit64.dll", isDirectory: false)
+        guard fm.fileExists(atPath: xtajit64.path) else { return false }
+        let markerURL = dir.appendingPathComponent("translator.json", isDirectory: false)
+        if let data = try? Data(contentsOf: markerURL),
+           let text = String(data: data, encoding: .utf8)?.lowercased(),
+           text.contains("fex") {
+            return true
+        }
+        let cross86Svc = dir.appendingPathComponent("lib/wine/aarch64-windows/cross86-cache-service.exe", isDirectory: false)
+        let xtajit32 = dir.appendingPathComponent("lib/wine/aarch64-windows/xtajit.dll", isDirectory: false)
+        return !fm.fileExists(atPath: cross86Svc.path) && fm.fileExists(atPath: xtajit32.path)
+    }
+
+    /// Materialize ~/Library/Application Support/Val-Wine/runtime-fex from the embedded
+    /// runtime/lib/translator-fex bundle using APFS CoW cloning so every cloud update
+    /// automatically ships both Cross86 and FEX with near-zero extra disk usage.
+    @discardableResult
+    static func materializeManagedFexRuntimeIfNeeded(paths: ContainerPaths) -> Bool {
+        guard !paths.isDemoSession else { return false }
+        let fm = FileManager.default
+        let baseRT = paths.managedRuntimeURL
+        let bundleDir = baseRT.appendingPathComponent("lib/translator-fex", isDirectory: true)
+        let fexNtdll = bundleDir.appendingPathComponent("aarch64-unix/ntdll.so")
+        let fexJit64 = bundleDir.appendingPathComponent("aarch64-windows/xtajit64.dll")
+        let fexJit32 = bundleDir.appendingPathComponent("aarch64-windows/xtajit.dll")
+
+        guard isValidRuntimeDirectory(baseRT),
+              fm.fileExists(atPath: fexNtdll.path),
+              fm.fileExists(atPath: fexJit64.path),
+              fm.fileExists(atPath: fexJit32.path) else {
+            return false
+        }
+
+        func fileSig(_ url: URL) -> String {
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path) else { return "missing" }
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+            let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            return "\(size):\(Int64(mtime))"
+        }
+
+        let versionText = ((try? String(contentsOf: paths.runtimeVersionURL, encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceStamp = [
+            "v1",
+            versionText,
+            fileSig(fexNtdll),
+            fileSig(fexJit64),
+            fileSig(fexJit32),
+            fileSig(baseRT.appendingPathComponent("lib/wine/aarch64-windows/ntoskrnl.exe")),
+            fileSig(baseRT.appendingPathComponent("lib/wine/aarch64-unix/win32u.so")),
+            fileSig(baseRT.appendingPathComponent("lib/gfx-malt-dxmt/aarch64-unix/winemetal.so"))
+        ].joined(separator: "|")
+
+        let dstRT = paths.managedFexRuntimeURL
+        let stampURL = dstRT.appendingPathComponent(".fex-source-stamp")
+        if isValidFexRuntimeDirectory(dstRT),
+           let existingStamp = try? String(contentsOf: stampURL, encoding: .utf8),
+           existingStamp == sourceStamp {
+            return true
+        }
+
+        let staging = paths.rootURL.appendingPathComponent(".runtime-fex-staging-\(UUID().uuidString)", isDirectory: true)
+        try? fm.removeItem(at: staging)
+
+        // Prefer APFS copy-on-write clone (/bin/cp -cR) for near-instant, near-zero-space materialization
+        let cp = Process()
+        cp.executableURL = URL(fileURLWithPath: "/bin/cp")
+        cp.arguments = ["-cR", baseRT.path, staging.path]
+        cp.standardOutput = FileHandle.nullDevice
+        cp.standardError = FileHandle.nullDevice
+        var cloned = false
+        if (try? cp.run()) != nil {
+            cp.waitUntilExit()
+            cloned = (cp.terminationStatus == 0)
+        }
+        if !cloned {
+            try? fm.removeItem(at: staging)
+            do {
+                try fm.copyItem(at: baseRT, to: staging)
+            } catch {
+                try? fm.removeItem(at: staging)
+                return false
+            }
+        }
+
+        do {
+            // Overlay FEX translator files (always unlink destination first for Apple Silicon AMFI vnode safety)
+            let dstNtdll = staging.appendingPathComponent("lib/wine/aarch64-unix/ntdll.so")
+            let dstJit64 = staging.appendingPathComponent("lib/wine/aarch64-windows/xtajit64.dll")
+            let dstJit32 = staging.appendingPathComponent("lib/wine/aarch64-windows/xtajit.dll")
+            for (src, dst) in [(fexNtdll, dstNtdll), (fexJit64, dstJit64), (fexJit32, dstJit32)] {
+                try? fm.removeItem(at: dst)
+                try fm.copyItem(at: src, to: dst)
+            }
+
+            let srcMarker = bundleDir.appendingPathComponent("translator.json")
+            let dstMarker = staging.appendingPathComponent("translator.json")
+            try? fm.removeItem(at: dstMarker)
+            if fm.fileExists(atPath: srcMarker.path) {
+                try fm.copyItem(at: srcMarker, to: dstMarker)
+            } else {
+                try "{\"engine\":\"fex\",\"name\":\"Malt-Fex\"}\n".write(to: dstMarker, atomically: true, encoding: .utf8)
+            }
+
+            // Strip Cross86-only binaries and nested bundle inside runtime-fex
+            try? fm.removeItem(at: staging.appendingPathComponent("lib/wine/aarch64-windows/cross86-cache-service.exe"))
+            try? fm.removeItem(at: staging.appendingPathComponent("lib/wine/aarch64-unix/xtajit64.so"))
+            try? fm.removeItem(at: staging.appendingPathComponent("lib/translator-fex"))
+
+            try sourceStamp.write(to: staging.appendingPathComponent(".fex-source-stamp"), atomically: true, encoding: .utf8)
+
+            guard isValidFexRuntimeDirectory(staging) else {
+                try? fm.removeItem(at: staging)
+                return false
+            }
+
+            if fm.fileExists(atPath: dstRT.path) {
+                try fm.removeItem(at: dstRT)
+            }
+            try fm.moveItem(at: staging, to: dstRT)
+            return true
+        } catch {
+            try? fm.removeItem(at: staging)
+            return false
+        }
+    }
+
+    static func resolveFexRuntime(
+        paths: ContainerPaths,
+        fexRuntimePath: String? = nil,
+        devRuntimePath: String? = nil,
+        preferDevRuntime: Bool = false
+    ) -> WineRuntimeInfo? {
+        guard !paths.isDemoSession else { return nil }
+        var candidates: [(URL, String)] = []
+
+        if let envPath = ProcessInfo.processInfo.environment["VAL_WINE_FEX_RUNTIME"], !envPath.isEmpty {
+            candidates.append((URL(fileURLWithPath: envPath, isDirectory: true), "环境变量 FEX 运行库"))
+        }
+        if let fexRuntimePath, !fexRuntimePath.isEmpty {
+            candidates.append((URL(fileURLWithPath: fexRuntimePath, isDirectory: true), "本地 FEX 运行库"))
+        }
+        if preferDevRuntime, let devRuntimePath, !devRuntimePath.isEmpty {
+            let devURL = URL(fileURLWithPath: devRuntimePath, isDirectory: true)
+            let sibling = devURL.deletingLastPathComponent().appendingPathComponent("runtime-val-wine-fex", isDirectory: true)
+            candidates.append((sibling, "本地开发运行库 (FEX)"))
+        }
+        candidates.append((paths.managedFexRuntimeURL, "云端托管 FEX 运行库"))
+        if let resourceURL = Bundle.main.resourceURL {
+            candidates.append((resourceURL.appendingPathComponent("runtime-fex", isDirectory: true), "内置 FEX 运行库"))
+        }
+
+        for (dir, label) in candidates {
+            if isValidFexRuntimeDirectory(dir) {
+                return WineRuntimeInfo(
+                    rootURL: dir,
+                    wineExecutable: dir.appendingPathComponent("bin/wine", isDirectory: false),
+                    wineserverExecutable: dir.appendingPathComponent("bin/wineserver", isDirectory: false),
+                    sourceLabel: label
+                )
+            }
+        }
+        return nil
+    }
+
     static func resolve(
         paths: ContainerPaths,
         customPath: String? = nil,
         devRuntimePath: String? = nil,
-        preferDevRuntime: Bool = false
+        preferDevRuntime: Bool = false,
+        translationEngine: TranslationEngine = .cross86,
+        fexRuntimePath: String? = nil
     ) -> WineRuntimeInfo? {
+        if translationEngine == .fex,
+           let fexRT = resolveFexRuntime(
+               paths: paths,
+               fexRuntimePath: fexRuntimePath,
+               devRuntimePath: devRuntimePath,
+               preferDevRuntime: preferDevRuntime
+           ) {
+            return fexRT
+        }
+
         var candidates: [(URL, String)] = []
 
         if paths.isDemoSession {

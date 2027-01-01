@@ -109,11 +109,15 @@ struct SettingsSheetView: View {
 
                             Divider().overlay(Color.white.opacity(0.08))
 
-                            // Graphics Backend Switcher (DXMT / Molten3D — available to all users)
+                            translationEngineRow
+
+                            Divider().overlay(Color.white.opacity(0.08))
+
+                            // Graphics Backend Switcher (DXMT / Malt-DXMT / Molten3D — available to all users)
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 8) {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("渲染后端切换（DXMT / Molten3D）")
+                                        Text("渲染后端切换（DXMT / Malt-DXMT / Molten3D）")
                                             .font(.system(size: 12.5, weight: .semibold))
                                             .foregroundStyle(.white)
                                         Text(
@@ -156,31 +160,18 @@ struct SettingsSheetView: View {
                                     .clipShape(RoundedRectangle(cornerRadius: 6))
                                 }
 
-                                HStack(spacing: 8) {
-                                    ForEach(GraphicsBackend.allCases, id: \.self) { backend in
-                                        let isSelected = manager.effectiveGraphicsBackend == backend
-                                        let isDisabled = (backend == .molten3d && !manager.isMolten3DAvailable)
-                                        Button(action: { manager.setGraphicsBackend(backend) }) {
-                                            HStack(spacing: 6) {
-                                                Circle()
-                                                    .fill(isSelected ? .white : (isDisabled ? Color.white.opacity(0.20) : Color.white.opacity(0.38)))
-                                                    .frame(width: 6, height: 6)
-                                                Text(backend == .dxmt ? "DXMT（默认稳定）" : "Molten3D（实验）")
-                                                    .font(.system(size: 11.5, weight: isSelected ? .bold : .medium))
-                                            }
-                                            .foregroundStyle(isSelected ? .white : (isDisabled ? .white.opacity(0.35) : .white.opacity(0.78)))
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 6.5)
-                                            .background(isSelected ? Color.valRed : Color.white.opacity(0.06))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 5)
-                                                    .stroke(isSelected ? Color.valRed : Color.white.opacity(0.12), lineWidth: 1)
-                                            )
-                                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(isDisabled)
-                                    }
+                                graphicsBackendButtons
+
+                                if manager.effectiveGraphicsBackend == .maltDxmt {
+                                    settingToggleRow(
+                                        title: "Malt-DXMT 优先屏幕直出（Direct）",
+                                        subtitle: "开启后主线程直出屏幕（Metal HUD 显示 Direct，全屏原生分辨率下绕过桌面合成）；关闭则使用 R3 异步 Mailbox 竞技队列",
+                                        isOn: Binding(
+                                            get: { manager.state.maltDxmtDirectPresent },
+                                            set: { _ in manager.toggleMaltDxmtDirectPresent() }
+                                        )
+                                    )
+                                    .padding(.top, 4)
                                 }
                             }
                             .padding(.vertical, 2)
@@ -241,7 +232,10 @@ struct SettingsSheetView: View {
                         }
                     }
 
-                    // Section 2: macOS Permissions & Re-Authorization
+                    // Section 2: Host Audio Device Selection
+                    audioDevicesSection
+
+                    // Section 3: macOS Permissions & Re-Authorization
                     sectionCard(title: "macOS 系统权限与重新授权", icon: "hand.raised.fill") {
                         VStack(spacing: 10) {
                             permissionRow(
@@ -451,6 +445,232 @@ struct SettingsSheetView: View {
         .onAppear {
             manager.refreshMacOSPermissionStates()
         }
+    }
+
+    @ViewBuilder
+    private var translationEngineRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("翻译层引擎（Cross86 / FEX）")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text(
+                        manager.isFexAvailable
+                            ? "已就绪：FEX（\(manager.resolvedFexRuntime?.sourceLabel ?? "FEX")），切换时自动同步独立运行库与转译组件，共享游戏数据"
+                            : "未检测到 FEX 运行库，请先升级至最新云端运行时，或点击右侧「选择目录」指定本地目录"
+                    )
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.58))
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if manager.state.fexRuntimePath != nil {
+                    Button("清除") {
+                        manager.clearFexRuntimeDirectory()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                Button("选择目录") {
+                    manager.chooseFexRuntimeDirectory()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
+            HStack(spacing: 8) {
+                ForEach(TranslationEngine.allCases, id: \.self) { engine in
+                    translationEngineButton(engine)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func translationEngineButton(_ engine: TranslationEngine) -> some View {
+        let isSelected = manager.effectiveTranslationEngine == engine
+        let isDisabled = (engine == .fex && !manager.isFexAvailable)
+        Button(action: { manager.setTranslationEngine(engine) }) {
+            VStack(spacing: 2) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(isSelected ? .white : (isDisabled ? Color.white.opacity(0.20) : Color.white.opacity(0.38)))
+                        .frame(width: 6, height: 6)
+                    Text(engine.displayName)
+                        .font(.system(size: 11.5, weight: isSelected ? .bold : .semibold))
+                }
+                Text(engine.shortSubtitle)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(isSelected ? .white.opacity(0.88) : (isDisabled ? .white.opacity(0.26) : .white.opacity(0.52)))
+            }
+            .foregroundStyle(isSelected ? .white : (isDisabled ? .white.opacity(0.35) : .white.opacity(0.82)))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(isSelected ? Color.valRed : Color.white.opacity(0.06))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(isSelected ? Color.valRed : Color.white.opacity(0.12), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+    }
+
+    @ViewBuilder
+    private var graphicsBackendButtons: some View {
+        HStack(spacing: 8) {
+            ForEach(GraphicsBackend.allCases, id: \.self) { backend in
+                graphicsBackendButton(backend)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func graphicsBackendButton(_ backend: GraphicsBackend) -> some View {
+        let isSelected = manager.effectiveGraphicsBackend == backend
+        let isDisabled = (backend == .molten3d && !manager.isMolten3DAvailable)
+            || (backend == .dxmt && !manager.isOfficialDXMTAvailable)
+        Button(action: { manager.setGraphicsBackend(backend) }) {
+            VStack(spacing: 2) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(isSelected ? .white : (isDisabled ? Color.white.opacity(0.20) : Color.white.opacity(0.38)))
+                        .frame(width: 6, height: 6)
+                    Text(backend.displayName)
+                        .font(.system(size: 11.5, weight: isSelected ? .bold : .semibold))
+                }
+                Text(backend.shortSubtitle)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(isSelected ? .white.opacity(0.88) : (isDisabled ? .white.opacity(0.26) : .white.opacity(0.52)))
+            }
+            .foregroundStyle(isSelected ? .white : (isDisabled ? .white.opacity(0.35) : .white.opacity(0.82)))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(isSelected ? Color.valRed : Color.white.opacity(0.06))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(isSelected ? Color.valRed : Color.white.opacity(0.12), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+    }
+
+    @ViewBuilder
+    private var audioDevicesSection: some View {
+        sectionCard(title: "音频设备挂载自选（过滤虚拟/远控声卡）", icon: "speaker.wave.2.fill") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("仅勾选需要挂载进容器的物理扬声器/耳机与麦克风；取消勾选可屏蔽虚拟与远控声卡并清理容器内旧设备缓存（下次启动生效）。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.60))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if manager.hostAudioDevices.isEmpty {
+                    Text("暂未检测到音频设备，点击下方「刷新设备」重新扫描。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .padding(.vertical, 4)
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(manager.hostAudioDevices) { dev in
+                            audioDeviceRow(dev)
+                        }
+                    }
+                }
+
+                if let audioNote = manager.audioStatusMessage {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(hex: 0x34D399))
+                        Text(audioNote)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.78))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    actionButton(title: "刷新设备", icon: "arrow.clockwise", accent: false) {
+                        manager.refreshHostAudioDevices()
+                    }
+                    actionButton(title: "仅选物理设备", icon: "hifispeaker.fill", accent: false) {
+                        manager.selectPhysicalAudioDevicesOnly()
+                    }
+                    actionButton(title: "清理未选缓存", icon: "trash.fill", accent: false) {
+                        manager.cleanUnselectedAudioCache()
+                    }
+                    Spacer()
+                }
+            }
+        }
+        .onAppear {
+            manager.refreshHostAudioDevices()
+        }
+    }
+
+    @ViewBuilder
+    private func audioDeviceRow(_ dev: HostAudioDevice) -> some View {
+        let isOn = manager.isAudioDeviceAllowed(dev.uid)
+        HStack(spacing: 10) {
+            Toggle("", isOn: Binding(
+                get: { isOn },
+                set: { _ in manager.toggleAudioDevice(dev.uid) }
+            ))
+            .labelsHidden()
+            .toggleStyle(.checkbox)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(dev.name)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isOn ? .white : .white.opacity(0.50))
+                        .lineLimit(1)
+                    ForEach(dev.roleBadges, id: \.self) { badge in
+                        let isVirt = badge == "虚拟/远控"
+                        Text(badge)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(isVirt ? Color(hex: 0xFBBF24) : .white.opacity(0.75))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(isVirt ? Color(hex: 0xF59E0B).opacity(0.18) : Color.white.opacity(0.09))
+                            .clipShape(Capsule())
+                    }
+                }
+                Text(dev.uid)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.38))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.white.opacity(isOn ? 0.06 : 0.025))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(Color.white.opacity(isOn ? 0.14 : 0.06), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 7))
     }
 
     private func sectionCard<Content: View>(title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {

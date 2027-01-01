@@ -336,13 +336,18 @@ struct MainContentView: View {
 
                     Button(action: {
                         manager.refreshMacOSPermissionStates()
+                        manager.refreshHostAudioDevices()
                         manager.showSettingsSheet = true
                     }) {
                         HStack(spacing: 5) {
                             Circle()
-                                .fill(manager.effectiveGraphicsBackend == .molten3d ? Color(hex: 0x38BDF8) : Color(hex: 0x34D399))
+                                .fill(
+                                    manager.effectiveGraphicsBackend == .molten3d
+                                        ? Color(hex: 0x38BDF8)
+                                        : (manager.effectiveGraphicsBackend == .dxmt ? Color(hex: 0xA78BFA) : Color(hex: 0x34D399))
+                                )
                                 .frame(width: 6, height: 6)
-                            Text(manager.effectiveGraphicsBackend.displayName)
+                            Text("\(manager.effectiveTranslationEngine.displayName) · \(manager.effectiveGraphicsBackend.displayName)")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .tracking(0.4)
                         }
@@ -357,7 +362,7 @@ struct MainContentView: View {
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help("当前渲染后端：\(manager.effectiveGraphicsBackend.displayName)（点击打开设置切换）")
+                    .help("当前环境：\(manager.effectiveTranslationEngine.displayName) · \(manager.effectiveGraphicsBackend.displayName)（点击打开设置切换）")
                     .onHover { hovering in
                         if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
                     }

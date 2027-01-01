@@ -25,6 +25,7 @@ enum PESignatureVerifier {
     }
 
     private static let peExtensions: Set<String> = ["dll", "exe", "sys", "drv", "cpl", "ocx"]
+    private static let syncLock = NSLock()
 
     enum PECheckState {
         case notPE
@@ -105,21 +106,33 @@ enum PESignatureVerifier {
     static func verifyAndHeal(
         runtime: WineRuntimeInfo,
         paths: ContainerPaths,
-        graphicsBackend: GraphicsBackend = .dxmt
+        graphicsBackend: GraphicsBackend = .maltDxmt
     ) -> Report {
+        syncLock.lock()
+        defer { syncLock.unlock() }
+
         let fm = FileManager.default
         let wineLib = runtime.libURL.appendingPathComponent("wine", isDirectory: true)
         let aarch64Win = wineLib.appendingPathComponent("aarch64-windows", isDirectory: true)
         let i386Win = wineLib.appendingPathComponent("i386-windows", isDirectory: true)
-        let dxmtAarch64 = runtime.dxmtDllPath.appendingPathComponent("aarch64-windows", isDirectory: true)
-        let dxmtI386 = runtime.dxmtDllPath.appendingPathComponent("i386-windows", isDirectory: true)
+        let activeDxmtRoot = runtime.activeDxmtDirectory(for: graphicsBackend)
+        let dxmtAarch64 = activeDxmtRoot.appendingPathComponent("aarch64-windows", isDirectory: true)
+        let dxmtI386 = activeDxmtRoot.appendingPathComponent("i386-windows", isDirectory: true)
+        let activeDxmtLabel = activeDxmtRoot.lastPathComponent
 
-        let scanDirs: [(URL, String)] = [
+        var scanDirs: [(URL, String)] = [
             (aarch64Win, "aarch64-windows"),
             (i386Win, "i386-windows"),
-            (dxmtAarch64, "gfx-dxmt/aarch64-windows"),
-            (dxmtI386, "gfx-dxmt/i386-windows")
+            (dxmtAarch64, "\(activeDxmtLabel)/aarch64-windows"),
+            (dxmtI386, "\(activeDxmtLabel)/i386-windows")
         ]
+        // Also audit the secondary DXMT directory if installed so runtime completeness is verified
+        let otherDxmtRoot = (activeDxmtRoot == runtime.officialDxmtDllPath) ? runtime.maltDxmtDllPath : runtime.officialDxmtDllPath
+        if otherDxmtRoot != activeDxmtRoot && fm.fileExists(atPath: otherDxmtRoot.path) {
+            let otherLabel = otherDxmtRoot.lastPathComponent
+            scanDirs.append((otherDxmtRoot.appendingPathComponent("aarch64-windows", isDirectory: true), "\(otherLabel)/aarch64-windows"))
+            scanDirs.append((otherDxmtRoot.appendingPathComponent("i386-windows", isDirectory: true), "\(otherLabel)/i386-windows"))
+        }
 
         var checkedRuntime = 0
         var unsignedRuntime: [String] = []
@@ -151,9 +164,9 @@ enum PESignatureVerifier {
                         signedAarch64Map[key] = item
                     } else if label == "i386-windows" {
                         signedI386Map[key] = item
-                    } else if graphicsBackend == .dxmt && label == "gfx-dxmt/aarch64-windows" {
+                    } else if graphicsBackend != .molten3d && label == "\(activeDxmtLabel)/aarch64-windows" {
                         signedAarch64Map[key] = item
-                    } else if graphicsBackend == .dxmt && label == "gfx-dxmt/i386-windows" {
+                    } else if graphicsBackend != .molten3d && label == "\(activeDxmtLabel)/i386-windows" {
                         signedI386Map[key] = item
                     }
                 case .unsigned:
@@ -216,8 +229,15 @@ enum PESignatureVerifier {
                 }
                 // Auto-heal when unsigned, size differs, or content differs (e.g. switching dev <-> user runtime)
                 if needsSync(prefixItem: item, runtimeSource: rtSource, state: state) {
-                    try? fm.removeItem(at: item)
-                    try? fm.copyItem(at: rtSource, to: item)
+                    let tmpURL = item.deletingLastPathComponent()
+                        .appendingPathComponent(".\(item.lastPathComponent).valwine-tmp-\(UUID().uuidString)")
+                    try? fm.removeItem(at: tmpURL)
+                    do {
+                        try fm.copyItem(at: rtSource, to: tmpURL)
+                        _ = try fm.replaceItemAt(item, withItemAt: tmpURL, backupItemName: nil, options: [])
+                    } catch {
+                        try? fm.removeItem(at: tmpURL)
+                    }
                     if inspectPEFile(at: item) == .signed {
                         repairedPrefix += 1
                     } else {
