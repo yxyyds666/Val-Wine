@@ -103,6 +103,7 @@ enum LauncherPhase: Equatable {
     case installing(progress: Double, message: String)
     case ready
     case checkingVersion
+    case preflight
     case launching
     case running
     case stopping
@@ -111,7 +112,7 @@ enum LauncherPhase: Equatable {
         switch self {
         case .onboarding, .installing:
             return true
-        case .ready, .checkingVersion, .launching, .running, .stopping:
+        case .ready, .checkingVersion, .preflight, .launching, .running, .stopping:
             return false
         }
     }
@@ -230,6 +231,7 @@ struct WineRuntimeInfo: Equatable {
     var dxmtDllPath: URL { libURL.appendingPathComponent("gfx-dxmt", isDirectory: true) }
     var molten3DDllPath: URL { libURL.appendingPathComponent("gfx-molten3d", isDirectory: true) }
     var vulkanICDURL: URL { rootURL.appendingPathComponent("share/vulkan/icd.d/MoltenVK_icd.json", isDirectory: false) }
+    var preflightExecutable: URL { rootURL.appendingPathComponent("share/val-wine/valwine_preflight.exe", isDirectory: false) }
 }
 
 enum RuntimeResolver {

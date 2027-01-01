@@ -33,6 +33,11 @@ final class WineContainerManager: ObservableObject {
     @Published var hardwareReport: HardwarePassthroughReport? = nil
     @Published var isSyncingHardwareRegistry: Bool = false
 
+    // MARK: - Two-Stage Pre-Launch Version Check & PE Preflight Drawer State
+    @Published var versionCheckSteps: [VersionCheckStep] = []
+    @Published var preflightItems: [PreflightCheckItem] = []
+    @Published var preflightState: PreflightRunState = .idle
+
     // MARK: - macOS Permissions & Demo Mode State
     @Published var microphonePermissionState: MacOSPermissionState = .unknown
     @Published var inputMonitoringPermissionState: MacOSPermissionState = .unknown
@@ -50,6 +55,7 @@ final class WineContainerManager: ObservableObject {
     private var launchStartedAt: Date?
     private var activeProcess: Process?
     private var launchTask: Task<Void, Never>?
+    private var preflightTask: Task<Void, Never>?
     private var monitorTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
     private var updateTask: Task<Void, Never>?
@@ -1197,6 +1203,14 @@ final class WineContainerManager: ObservableObject {
         switch phase {
         case .ready:
             preLaunchCheckAndStartGame()
+        case .preflight:
+            if preflightState.isAllPassed {
+                preflightTask?.cancel()
+                preflightTask = nil
+                startGame()
+            } else if preflightState.hasFailure {
+                rerunPreflightCheck()
+            }
         case .running, .launching:
             stopGame()
         default:
@@ -1204,11 +1218,86 @@ final class WineContainerManager: ObservableObject {
         }
     }
 
-    /// Pre-launch version self-check (checks local launcher & runtime against cloud manifest before starting game).
-    /// Passes straight into startGame() when up-to-date; pops update sheet when an update is needed.
+    func cancelVersionCheck() {
+        launchTask?.cancel()
+        launchTask = nil
+        versionCheckSteps = []
+        if phase == .checkingVersion {
+            phase = .ready
+            statusBannerMessage = nil
+        }
+    }
+
+    func dismissPreflightDrawer() {
+        preflightTask?.cancel()
+        preflightTask = nil
+        preflightItems = []
+        preflightState = .idle
+        if phase == .preflight {
+            phase = .ready
+            statusBannerMessage = nil
+        }
+    }
+
+    func rerunPreflightCheck() {
+        guard phase == .preflight || phase == .ready else { return }
+        phase = .preflight
+        runPreflightCheck()
+    }
+
+    func launchGameIgnoringPreflightFailure() {
+        preflightTask?.cancel()
+        preflightTask = nil
+        preflightState = .idle
+        startGame()
+    }
+
+    func repairAndRerunPreflight() {
+        guard !preflightState.isBusy else { return }
+        runtimeInfo = resolveActiveRuntime()
+        guard let activeRuntime = runtimeInfo else {
+            preflightState = .error("未找到可用运行时目录，请先在右上角检查更新或重新安装运行时。")
+            return
+        }
+
+        preflightTask?.cancel()
+        preflightItems = []
+        preflightState = .repairing
+        statusBannerMessage = "正在同步容器库、补齐根证书并刷新硬件档案..."
+
+        preflightTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.syncPrefixAfterRuntimeUpdate(runtime: activeRuntime, resetHardwareRegistry: false)
+                guard !Task.isCancelled, self.phase == .preflight else { return }
+                self.statusBannerMessage = "容器修复完成，正在重新执行启动自检..."
+                self.runPreflightCheck()
+            } catch {
+                guard !Task.isCancelled, self.phase == .preflight else { return }
+                self.preflightState = .error("自动修复失败：\(error.localizedDescription)")
+                self.statusBannerMessage = "容器自动修复失败"
+            }
+        }
+    }
+
+    private func updateVersionStep(id: String, status: VersionCheckStepStatus, detail: String) {
+        if let idx = versionCheckSteps.firstIndex(where: { $0.id == id }) {
+            versionCheckSteps[idx].status = status
+            versionCheckSteps[idx].detail = detail
+        }
+    }
+
+    /// Stage 1: Cloud sync + version & signature check overlay.
+    /// On pass, transitions smoothly to Stage 2 (.preflight), changing the CTA to "启动游戏"
+    /// and expanding the top "启动自检" drawer running valwine_preflight.exe.
     private func preLaunchCheckAndStartGame() {
         errorMessage = nil
-        statusBannerMessage = "正在自检本地版本..."
+        statusBannerMessage = "正在执行云端同步与版本自检..."
+        versionCheckSteps = [
+            VersionCheckStep(id: "cloud", title: "云端清单同步与版本核对", detail: "正在连接云端核对启动器与运行时版本...", status: .running),
+            VersionCheckStep(id: "integrity", title: "运行库与容器文件校验", detail: "等待版本核对完成...", status: .pending),
+            VersionCheckStep(id: "preflight_bin", title: "启动自检组件就绪确认", detail: "等待文件校验完成...", status: .pending)
+        ]
         phase = .checkingVersion
 
         launchTask?.cancel()
@@ -1233,31 +1322,41 @@ final class WineContainerManager: ObservableObject {
                 let needRuntimeUpdate = !usingLocalDevRuntime && self.hasRuntimeUpdate
 
                 if needLauncherUpdate || needRuntimeUpdate {
-                    self.phase = .ready
                     if needLauncherUpdate, let lVer = manifest.launcherLatest?.version {
+                        self.updateVersionStep(id: "cloud", status: .failed, detail: "发现新版启动器 L \(lVer)，需先更新")
                         self.statusBannerMessage = "检测到新版启动器 L \(lVer)，请先完成更新"
                     } else {
+                        self.updateVersionStep(id: "cloud", status: .failed, detail: "发现新版运行时 Vw \(manifest.version)，需先更新")
                         self.statusBannerMessage = "检测到新版运行时 Vw \(manifest.version)，请先完成更新"
                     }
+                    self.phase = .ready
                     self.showUpdateSheet = true
                     return
                 }
+
+                let rtDesc = usingLocalDevRuntime
+                    ? "本地开发运行库"
+                    : "Vw \(self.localRuntimeVersion ?? manifest.version)"
+                self.updateVersionStep(id: "cloud", status: .passed, detail: "已是最新：启动器 L \(self.currentLauncherVersion) · \(rtDesc)")
             } catch {
                 guard !Task.isCancelled, self.phase == .checkingVersion else { return }
                 // Offline / timeout fallback: if local runtime is usable, don't block launching
                 if self.runtimeInfo == nil {
+                    self.updateVersionStep(id: "cloud", status: .failed, detail: "云端同步失败且未找到本地运行时")
                     self.phase = .ready
                     self.errorMessage = "版本自检失败且未找到本地运行时：\(error.localizedDescription)"
                     self.showUpdateSheet = true
                     return
                 }
-                self.statusBannerMessage = "云端版本检查超时，使用当前本地版本直接启动"
+                self.updateVersionStep(id: "cloud", status: .passed, detail: "云端请求超时，使用本地版本继续核验")
+                self.statusBannerMessage = "云端版本检查超时，使用当前本地版本继续自检"
             }
 
             guard !Task.isCancelled, self.phase == .checkingVersion else { return }
 
-            // Stage 2: Verify PE Authenticode signatures across all runtime & container libraries (auto-healing stale prefix copies)
+            // Stage 1.2: Verify PE signatures across all runtime & container libraries (auto-healing stale prefix copies)
             if let activeRuntime = self.runtimeInfo {
+                self.updateVersionStep(id: "integrity", status: .running, detail: "正在核验运行库与容器内全部系统文件...")
                 self.statusBannerMessage = "正在校验全部运行库文件完整性与签名..."
                 let sigReport = await Task.detached(priority: .userInitiated) { [paths = self.paths] in
                     PESignatureVerifier.verifyAndHeal(runtime: activeRuntime, paths: paths)
@@ -1265,6 +1364,7 @@ final class WineContainerManager: ObservableObject {
                 guard !Task.isCancelled, self.phase == .checkingVersion else { return }
 
                 if !sigReport.isHealthy {
+                    self.updateVersionStep(id: "integrity", status: .failed, detail: "发现 \(sigReport.totalUnsigned) 个文件缺少完整签名")
                     self.phase = .ready
                     let detail = "启动前库文件校验发现 \(sigReport.totalUnsigned) 个文件缺少完整签名（\(sigReport.sampleUnsignedNames) 等），请点击下方「重新校验 / 修复运行时」升级完整全签运行库。"
                     self.statusBannerMessage = "签名自检未通过（缺签 \(sigReport.totalUnsigned) 个库），请先修复运行时"
@@ -1274,14 +1374,89 @@ final class WineContainerManager: ObservableObject {
                 }
 
                 if sigReport.repairedPrefixCount > 0 {
-                    self.statusBannerMessage = "版本与全部 \(sigReport.checkedRuntimeCount) 个库校验通过（已自动修复 \(sigReport.repairedPrefixCount) 个容器库）"
+                    self.updateVersionStep(id: "integrity", status: .passed, detail: "全部 \(sigReport.checkedRuntimeCount) 个库通过（已自动修复 \(sigReport.repairedPrefixCount) 个容器库）")
                 } else {
-                    self.statusBannerMessage = "版本与全部 \(sigReport.checkedRuntimeCount) 个库签名自检通过"
+                    self.updateVersionStep(id: "integrity", status: .passed, detail: "全部 \(sigReport.checkedRuntimeCount) 个运行库与容器文件完整通过")
                 }
-            }
 
-            guard !Task.isCancelled, self.phase == .checkingVersion else { return }
-            self.startGame()
+                // Stage 1.3: Confirm preflight PE binary presence
+                self.updateVersionStep(id: "preflight_bin", status: .running, detail: "正在定位容器自检程序...")
+                let hasPreflightExe = FileManager.default.fileExists(atPath: activeRuntime.preflightExecutable.path)
+                if hasPreflightExe {
+                    self.updateVersionStep(id: "preflight_bin", status: .passed, detail: "已就绪：\(activeRuntime.preflightExecutable.lastPathComponent)")
+                } else {
+                    self.updateVersionStep(id: "preflight_bin", status: .passed, detail: "当前运行库未包含独立自检程序，将直接进入启动")
+                }
+
+                try? await Task.sleep(nanoseconds: 420_000_000)
+                guard !Task.isCancelled, self.phase == .checkingVersion else { return }
+
+                if hasPreflightExe {
+                    self.phase = .preflight
+                    self.runPreflightCheck()
+                } else {
+                    self.startGame()
+                }
+            } else {
+                self.phase = .ready
+                self.errorMessage = "未检测到可用运行库，请先在右上角下载云端运行时"
+                self.showUpdateSheet = true
+            }
+        }
+    }
+
+    /// Stage 2: Runs valwine_preflight.exe inside the active Wine container and streams results into the drawer.
+    private func runPreflightCheck() {
+        runtimeInfo = resolveActiveRuntime()
+        guard let activeRuntime = runtimeInfo else {
+            preflightState = .error("未检测到可用运行时，请先检查更新或安装运行时。")
+            return
+        }
+
+        preflightTask?.cancel()
+        preflightItems = []
+        preflightState = .running
+        statusBannerMessage = "正在展开启动自检并扫描容器运行环境..."
+
+        let env = buildWineEnvironment(runtime: activeRuntime)
+        preflightTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try self.ensureIndependentContainerLayout()
+                let summary = try await PreflightRunner.run(
+                    runtime: activeRuntime,
+                    environment: env,
+                    timeoutSeconds: 20.0
+                ) { [weak self] item in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.phase == .preflight else { return }
+                        if let idx = self.preflightItems.firstIndex(where: { $0.id == item.id }) {
+                            self.preflightItems[idx] = item
+                        } else {
+                            self.preflightItems.append(item)
+                        }
+                    }
+                }
+                guard !Task.isCancelled, self.phase == .preflight else { return }
+                self.preflightState = .completed(
+                    passed: summary.passed,
+                    warned: summary.warned,
+                    failed: summary.failed,
+                    elapsedMs: summary.elapsedMs
+                )
+                if summary.failed == 0 {
+                    let sec = String(format: "%.2f", Double(summary.elapsedMs) / 1000.0)
+                    self.statusBannerMessage = "启动自检全部通过（\(summary.passed) 项 · \(sec)s），点击「启动游戏」立即进入"
+                } else {
+                    self.statusBannerMessage = "启动自检发现 \(summary.failed) 项异常，请查看上方抽屉明细或点击一键修复"
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, self.phase == .preflight else { return }
+                self.preflightState = .error(error.localizedDescription)
+                self.statusBannerMessage = "启动自检执行异常，可点击一键修复或重检"
+            }
         }
     }
 

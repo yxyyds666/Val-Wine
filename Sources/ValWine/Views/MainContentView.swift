@@ -11,7 +11,10 @@ struct MainContentView: View {
     }
 
     private var isBusy: Bool {
-        manager.phase == .checkingVersion || manager.phase == .launching || manager.phase == .stopping
+        manager.phase == .checkingVersion
+            || (manager.phase == .preflight && manager.preflightState.isBusy)
+            || manager.phase == .launching
+            || manager.phase == .stopping
     }
 
     var body: some View {
@@ -34,9 +37,16 @@ struct MainContentView: View {
                 OnboardingCardView(manager: manager)
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
+
+            // 5. Stage 1 Version & Signature Self-Check Overlay
+            if manager.phase == .checkingVersion {
+                VersionCheckOverlayView(manager: manager)
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
+            }
         }
         .frame(minWidth: 900, idealWidth: 960, minHeight: 540, idealHeight: 580)
         .animation(.easeInOut(duration: 0.28), value: manager.phase.isOnboardingVisible)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: manager.phase)
         .sheet(isPresented: $manager.showUpdateSheet) {
             RuntimeUpdateSheetView(manager: manager)
                 .interactiveDismissDisabled(manager.isUpdatingRuntime || manager.isUpdatingLauncher || manager.isForceUpdateRequired)
@@ -88,12 +98,14 @@ struct MainContentView: View {
                     .frame(width: 340, alignment: .trailing)
                 }
                 .padding(.trailing, 36)
+                .opacity(manager.phase == .preflight ? 0.14 : 1.0)
+                .animation(.easeInOut(duration: 0.24), value: manager.phase == .preflight)
 
                 Spacer()
             }
 
-            // Bottom main bar: Brand + Status on left, Timer + Double-frame CTA on right
-            VStack {
+            // Bottom main bar: Brand + Status on left, Preflight Drawer + Timer + Double-frame CTA on right
+            VStack(spacing: 0) {
                 Spacer()
 
                 HStack(alignment: .bottom, spacing: 20) {
@@ -130,24 +142,36 @@ struct MainContentView: View {
 
                     Spacer()
 
-                    // Bottom-right runtime timer + Style C double-frame tactical button
-                    HStack(alignment: .center, spacing: 14) {
-                        if isRunning {
-                            Text(manager.formattedElapsedTime)
-                                .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.74))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.black.opacity(0.38))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                    // Bottom-right drawer (rises smoothly above CTA during .preflight) + timer + Style C CTA
+                    VStack(alignment: .trailing, spacing: 12) {
+                        if manager.phase == .preflight {
+                            LaunchPreflightDrawerView(manager: manager)
+                                .transition(
+                                    .asymmetric(
+                                        insertion: .move(edge: .bottom).combined(with: .opacity),
+                                        removal: .move(edge: .bottom).combined(with: .opacity)
+                                    )
                                 )
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                                .transition(.opacity)
                         }
 
-                        tacticalCtaButton
+                        HStack(alignment: .center, spacing: 14) {
+                            if isRunning {
+                                Text(manager.formattedElapsedTime)
+                                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.74))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color.black.opacity(0.38))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .transition(.opacity)
+                            }
+
+                            tacticalCtaButton
+                        }
                     }
                 }
                 .padding(.horizontal, 34)
@@ -564,7 +588,15 @@ struct MainContentView: View {
         }
         switch manager.phase {
         case .checkingVersion:
-            return "正在自检本地版本与全部运行库完整性..."
+            return "正在同步云端清单并自检运行库完整性..."
+        case .preflight:
+            if manager.preflightState.isBusy {
+                return "正在容器内运行启动自检程序..."
+            } else if manager.preflightState.hasFailure {
+                return "启动自检发现异常项，请查看上方抽屉明细或一键修复"
+            } else {
+                return "启动自检全部通过 · 点击右下角「启动游戏」立即进入"
+            }
         case .launching:
             return "正在拉起独立容器与官方启动器..."
         case .running:
@@ -578,7 +610,7 @@ struct MainContentView: View {
             if let name = manager.state.launcherDisplayName {
                 return "独立容器已就绪 · \(name)"
             }
-            return "独立容器已就绪 · 点击右下角启动官方启动器"
+            return "独立容器已就绪 · 点击右下角「开始游戏」进行云端同步与自检"
         }
     }
 
@@ -699,7 +731,9 @@ struct MainContentView: View {
     private var ctaLabel: String {
         switch manager.phase {
         case .checkingVersion:
-            return "自检中"
+            return "版本自检中"
+        case .preflight:
+            return manager.preflightState.hasFailure ? "重新自检" : "启动游戏"
         case .launching:
             return "正在启动"
         case .stopping:
@@ -707,7 +741,7 @@ struct MainContentView: View {
         case .running:
             return "关闭游戏"
         default:
-            return manager.isForceUpdateRequired ? "更新运行时" : "启动游戏"
+            return manager.isForceUpdateRequired ? "更新运行时" : "开始游戏"
         }
     }
 }
