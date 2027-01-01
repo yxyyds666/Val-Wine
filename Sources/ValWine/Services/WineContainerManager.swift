@@ -305,7 +305,7 @@ final class WineContainerManager: ObservableObject {
             try cross86JSON.write(to: paths.cross86ConfigURL, atomically: true, encoding: .utf8)
         }
 
-        // Independent dxmt.conf (Malt-DXMT competitive Mailbox + authentic Apple Silicon GPU passthrough)
+        // Independent dxmt.conf (Malt-DXMT R2 competitive Mailbox + authentic Apple Silicon GPU passthrough)
         let needWriteDXMT: Bool = {
             guard fm.fileExists(atPath: paths.dxmtConfigURL.path),
                   let existing = try? String(contentsOf: paths.dxmtConfigURL, encoding: .utf8) else {
@@ -313,14 +313,17 @@ final class WineContainerManager: ObservableObject {
             }
             return !existing.contains("d3d11.maxFeatureLevel")
                 || !existing.contains("dxmt.presentMode")
-                || existing.contains("d3d11.preferredMaxFrameRate")
+                || !existing.contains("dxmt.mailboxConvertRGBA")
         }()
         if needWriteDXMT {
             let dxmtConf = """
-            # Val-Wine Independent Malt-DXMT Configuration
+            # Val-Wine Independent Malt-DXMT R2 Configuration
             d3d11.maxFeatureLevel = 11_1
-            dxgi.syncInterval = 0
             dxmt.presentMode = competitive
+            dxgi.syncInterval = 0
+            d3d11.preferredMaxFrameRate = 0
+            dxmt.mailboxLateSelect = True
+            dxmt.mailboxConvertRGBA = True
             dxgi.framebufferOnly = True
             """
             try dxmtConf.write(to: paths.dxmtConfigURL, atomically: true, encoding: .utf8)
@@ -435,7 +438,7 @@ final class WineContainerManager: ObservableObject {
             env["DXMT_CONFIG_FILE"] = paths.dxmtConfigURL.path
             env["DXMT_SHADER_CACHE_PATH"] = paths.dxmtCacheURL.path
             env["DXMT_LOG_LEVEL"] = "info"
-            env["DXMT_CONFIG"] = "dxgi.uncapPresent=True;dxmt.presentMode=competitive;dxgi.syncInterval=0;dxgi.framebufferOnly=True"
+            env["DXMT_CONFIG"] = "dxgi.uncapPresent=True;dxmt.presentMode=competitive;dxgi.syncInterval=0;d3d11.preferredMaxFrameRate=0;dxgi.framebufferOnly=True"
         }
 
         return env
@@ -1358,8 +1361,9 @@ final class WineContainerManager: ObservableObject {
             if let activeRuntime = self.runtimeInfo {
                 self.updateVersionStep(id: "integrity", status: .running, detail: "正在核验运行库与容器内全部系统文件...")
                 self.statusBannerMessage = "正在校验全部运行库文件完整性与签名..."
+                let backend = self.effectiveGraphicsBackend
                 let sigReport = await Task.detached(priority: .userInitiated) { [paths = self.paths] in
-                    PESignatureVerifier.verifyAndHeal(runtime: activeRuntime, paths: paths)
+                    PESignatureVerifier.verifyAndHeal(runtime: activeRuntime, paths: paths, graphicsBackend: backend)
                 }.value
                 guard !Task.isCancelled, self.phase == .checkingVersion else { return }
 
@@ -2358,6 +2362,11 @@ final class WineContainerManager: ObservableObject {
         syncGraphicsBackendIntoPrefix()
         if let active = runtimeInfo {
             syncTranslationBackendIntoPrefix(runtime: active)
+            let backend = effectiveGraphicsBackend
+            let paths = self.paths
+            Task.detached(priority: .userInitiated) {
+                _ = PESignatureVerifier.verifyAndHeal(runtime: active, paths: paths, graphicsBackend: backend)
+            }
         }
         if state.developerMode {
             let backendTag = effectiveGraphicsBackend.displayName
@@ -2632,6 +2641,34 @@ final class WineContainerManager: ObservableObject {
         } else {
             restoreDir(targetDir: system32, backupDir: backupSys32, files: Self.molten3DSystem32Files)
             restoreDir(targetDir: syswow64, backupDir: backupWow64, files: Self.molten3DSyswow64Files)
+            // Keep prefix DXMT & winemetal DLLs aligned with the currently active runtime (dev or user)
+            if let active = runtimeInfo ?? resolveActiveRuntime() {
+                let dxmtSyncPairs: [(URL, URL)] = [
+                    (active.dxmtDllPath.appendingPathComponent("aarch64-windows", isDirectory: true), system32),
+                    (active.dxmtDllPath.appendingPathComponent("i386-windows", isDirectory: true), syswow64)
+                ]
+                for (srcDir, dstDir) in dxmtSyncPairs {
+                    guard fm.fileExists(atPath: dstDir.path),
+                          let items = try? fm.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: [.isRegularFileKey]) else { continue }
+                    for srcFile in items where srcFile.pathExtension.lowercased() == "dll" {
+                        let dst = dstDir.appendingPathComponent(srcFile.lastPathComponent)
+                        if isSymlink(dst) || !fm.contentsEqual(atPath: dst.path, andPath: srcFile.path) {
+                            try? fm.removeItem(at: dst)
+                            try? fm.copyItem(at: srcFile, to: dst)
+                        }
+                    }
+                }
+                let metalPairs: [(URL, URL)] = [
+                    (active.libURL.appendingPathComponent("wine/aarch64-windows/winemetal.dll"), system32.appendingPathComponent("winemetal.dll")),
+                    (active.libURL.appendingPathComponent("wine/i386-windows/winemetal.dll"), syswow64.appendingPathComponent("winemetal.dll"))
+                ]
+                for (src, dst) in metalPairs where fm.fileExists(atPath: src.path) {
+                    if !fm.contentsEqual(atPath: dst.path, andPath: src.path) {
+                        try? fm.removeItem(at: dst)
+                        try? fm.copyItem(at: src, to: dst)
+                    }
+                }
+            }
         }
     }
 
@@ -2652,6 +2689,15 @@ final class WineContainerManager: ObservableObject {
         state.devRuntimePath = dir.path
         runtimeInfo = resolveActiveRuntime()
         saveState()
+        syncGraphicsBackendIntoPrefix()
+        if let active = runtimeInfo {
+            syncTranslationBackendIntoPrefix(runtime: active)
+            let backend = effectiveGraphicsBackend
+            let paths = self.paths
+            Task.detached(priority: .userInitiated) {
+                _ = PESignatureVerifier.verifyAndHeal(runtime: active, paths: paths, graphicsBackend: backend)
+            }
+        }
         statusBannerMessage = state.developerMode
             ? "已切换开发版运行库至：\(dir.lastPathComponent)（共享现有游戏数据）"
             : "已保存本地开发运行库：\(dir.lastPathComponent)（开启开发者模式后自动生效）"
@@ -2661,6 +2707,15 @@ final class WineContainerManager: ObservableObject {
         state.devRuntimePath = nil
         runtimeInfo = resolveActiveRuntime()
         saveState()
+        syncGraphicsBackendIntoPrefix()
+        if let active = runtimeInfo {
+            syncTranslationBackendIntoPrefix(runtime: active)
+            let backend = effectiveGraphicsBackend
+            let paths = self.paths
+            Task.detached(priority: .userInitiated) {
+                _ = PESignatureVerifier.verifyAndHeal(runtime: active, paths: paths, graphicsBackend: backend)
+            }
+        }
         statusBannerMessage = "已清除本地开发运行库配置，将始终使用云端托管运行库"
     }
 

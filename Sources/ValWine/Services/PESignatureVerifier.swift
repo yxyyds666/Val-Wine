@@ -102,7 +102,11 @@ enum PESignatureVerifier {
     }
 
     /// Scans all PE libraries in active runtime and auto-repairs any unsigned/stale copies in prefix.
-    static func verifyAndHeal(runtime: WineRuntimeInfo, paths: ContainerPaths) -> Report {
+    static func verifyAndHeal(
+        runtime: WineRuntimeInfo,
+        paths: ContainerPaths,
+        graphicsBackend: GraphicsBackend = .dxmt
+    ) -> Report {
         let fm = FileManager.default
         let wineLib = runtime.libURL.appendingPathComponent("wine", isDirectory: true)
         let aarch64Win = wineLib.appendingPathComponent("aarch64-windows", isDirectory: true)
@@ -147,6 +151,10 @@ enum PESignatureVerifier {
                         signedAarch64Map[key] = item
                     } else if label == "i386-windows" {
                         signedI386Map[key] = item
+                    } else if graphicsBackend == .dxmt && label == "gfx-dxmt/aarch64-windows" {
+                        signedAarch64Map[key] = item
+                    } else if graphicsBackend == .dxmt && label == "gfx-dxmt/i386-windows" {
+                        signedI386Map[key] = item
                     }
                 case .unsigned:
                     checkedRuntime += 1
@@ -170,6 +178,20 @@ enum PESignatureVerifier {
             "d3d9.dll", "d3d10core.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "nvapi64.dll"
         ]
 
+        func needsSync(prefixItem: URL, runtimeSource: URL, state: PECheckState) -> Bool {
+            if state == .unsigned { return true }
+            let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
+            let pVals = try? prefixItem.resourceValues(forKeys: keys)
+            let rVals = try? runtimeSource.resourceValues(forKeys: keys)
+            let pSize = pVals?.fileSize ?? -1
+            let rSize = rVals?.fileSize ?? -2
+            if pSize != rSize { return true }
+            if pVals?.contentModificationDate != rVals?.contentModificationDate {
+                return !fm.contentsEqual(atPath: prefixItem.path, andPath: runtimeSource.path)
+            }
+            return false
+        }
+
         for (pDir, rtMap, label) in prefixChecks {
             guard let items = try? fm.contentsOfDirectory(
                 at: pDir,
@@ -185,17 +207,15 @@ enum PESignatureVerifier {
                     continue
                 }
                 let state = inspectPEFile(at: item)
-                // Graphics backend DLLs (DXMT / Molten3D) are synced separately by syncGraphicsBackendIntoPrefix()
-                if graphicsManagedNames.contains(key) {
+                // Only skip graphics-managed DLLs when Molten3D owns them via symlinks
+                if graphicsBackend == .molten3d && graphicsManagedNames.contains(key) {
                     if state == .unsigned {
                         unsignedPrefix.append("\(label)/\(item.lastPathComponent)")
                     }
                     continue
                 }
-                // If prefix copy is unsigned or size differs from signed runtime copy, auto-heal from runtime
-                let pSize = (try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
-                let rSize = (try? rtSource.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -2
-                if state == .unsigned || pSize != rSize {
+                // Auto-heal when unsigned, size differs, or content differs (e.g. switching dev <-> user runtime)
+                if needsSync(prefixItem: item, runtimeSource: rtSource, state: state) {
                     try? fm.removeItem(at: item)
                     try? fm.copyItem(at: rtSource, to: item)
                     if inspectPEFile(at: item) == .signed {
