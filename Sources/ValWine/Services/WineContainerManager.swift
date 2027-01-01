@@ -1381,7 +1381,7 @@ final class WineContainerManager: ObservableObject {
                         title: "正在同步容器系统库与公钥证书...",
                         detail: "保留游戏本体与用户配置"
                     )
-                    try await self.syncPrefixAfterRuntimeUpdate(runtime: runtime)
+                    try await self.syncPrefixAfterRuntimeUpdate(runtime: runtime, resetHardwareRegistry: mode == .fullInstall)
                 }
 
                 self.updateProgress = RuntimeUpdateProgress(
@@ -1467,7 +1467,7 @@ final class WineContainerManager: ObservableObject {
     }
 
     /// Sync updated runtime DLLs/EXEs/drivers into an existing prefix & import public root cert (never touches games/)
-    private func syncPrefixAfterRuntimeUpdate(runtime: WineRuntimeInfo) async throws {
+    private func syncPrefixAfterRuntimeUpdate(runtime: WineRuntimeInfo, resetHardwareRegistry: Bool = false) async throws {
         let prefixPath = paths.prefixURL.path
         await Task.detached {
             Self.killContainerProcessesSync(runtime: runtime, prefixPath: prefixPath)
@@ -1559,34 +1559,30 @@ final class WineContainerManager: ObservableObject {
         var syncEnv = buildWineEnvironment(runtime: runtime)
         syncEnv["WINEDEBUG"] = "-all"
 
-        // Surgical hardware & Wine baseline registry reset (preserves 100% of game data, services & user login)
-        let resetKeys: [String] = [
-            "HKLM\\BCD00000000",
-            "HKLM\\System\\CurrentControlSet\\Control\\SystemInformation",
-            "HKLM\\System\\CurrentControlSet\\Services\\Disk\\Enum",
-            "HKLM\\System\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001",
-            "HKLM\\System\\CurrentControlSet\\Enum\\DISPLAY",
-            "HKLM\\System\\CurrentControlSet\\Control\\Video"
-        ]
-        for regKey in resetKeys {
-            _ = try? await runProcessAndWait(
-                executable: runtime.wineExecutable,
-                arguments: ["reg", "delete", regKey, "/f"],
-                environment: syncEnv,
-                logURL: logURL,
-                workingDirectory: paths.rootURL
-            )
-        }
-        _ = try? await runProcessAndWait(
-            executable: runtime.wineExecutable,
-            arguments: ["reg", "delete", "HKLM\\Software\\Microsoft\\Cryptography", "/v", "MachineGuid", "/f"],
-            environment: syncEnv,
-            logURL: logURL,
-            workingDirectory: paths.rootURL
-        )
-        if let h = openAppendFileHandle(for: logURL) {
-            h.write(Data("[Val-Wine] hardware/baseline registry reset completed (game & user data preserved)\n".utf8))
-            try? h.close()
+        // Only reset hardware/baseline registry on full-archive reinstall (never on incremental hot-updates),
+        // and preserve MachineGuid stability (wineboot -u writes deterministic per-Mac MachineGuid & Control\SystemInformation).
+        if resetHardwareRegistry {
+            let resetKeys: [String] = [
+                "HKLM\\BCD00000000",
+                "HKLM\\System\\CurrentControlSet\\Control\\SystemInformation",
+                "HKLM\\System\\CurrentControlSet\\Services\\Disk\\Enum",
+                "HKLM\\System\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001",
+                "HKLM\\System\\CurrentControlSet\\Enum\\DISPLAY",
+                "HKLM\\System\\CurrentControlSet\\Control\\Video"
+            ]
+            for regKey in resetKeys {
+                _ = try? await runProcessAndWait(
+                    executable: runtime.wineExecutable,
+                    arguments: ["reg", "delete", regKey, "/f"],
+                    environment: syncEnv,
+                    logURL: logURL,
+                    workingDirectory: paths.rootURL
+                )
+            }
+            if let h = openAppendFileHandle(for: logURL) {
+                h.write(Data("[Val-Wine] hardware/baseline registry reset completed (game, user data & MachineGuid preserved)\n".utf8))
+                try? h.close()
+            }
         }
 
         // Regenerate fresh hardware/BCD/SMBIOS/Disk keys with the newly updated wineboot.exe
