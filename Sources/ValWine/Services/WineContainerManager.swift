@@ -420,6 +420,34 @@ final class WineContainerManager: ObservableObject {
             }
         }
 
+        // Clean up legacy Wine AeDebug winedbg auto-debugger (matches standard Windows 11 and prevents
+        // CUI winedbg/conhost black terminal flashes stealing focus during background exception recovery)
+        if fm.fileExists(atPath: paths.systemRegURL.path),
+           let raw = Self.readRegistryText(at: paths.systemRegURL),
+           raw.contains("\"Debugger\"=\"winedbg --auto %ld %ld\"") {
+            var lines = raw.components(separatedBy: "\n")
+            var inAeDebug = false
+            var changed = false
+            for i in lines.indices {
+                let trimmed = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("[") {
+                    inAeDebug = trimmed.contains("Windows NT\\\\CurrentVersion\\\\AeDebug]")
+                } else if inAeDebug {
+                    if trimmed == "\"Auto\"=\"1\"" {
+                        lines[i] = lines[i].replacingOccurrences(of: "\"Auto\"=\"1\"", with: "\"Auto\"=\"0\"")
+                        changed = true
+                    } else if trimmed == "\"Debugger\"=\"winedbg --auto %ld %ld\"" {
+                        lines[i] = lines[i].replacingOccurrences(of: "\"Debugger\"=\"winedbg --auto %ld %ld\"", with: "\"Debugger\"=\"\"")
+                        changed = true
+                    }
+                }
+            }
+            if changed {
+                let updated = lines.joined(separator: "\n")
+                try? updated.write(to: paths.systemRegURL, atomically: true, encoding: .utf8)
+            }
+        }
+
         // Clean unchecked/virtual audio device cache entries & stale Wine Mono uninstall entries
         let devices = AudioDeviceManager.listHostAudioDevices()
         let allowedSet = Set(effectiveAllowedAudioUIDs(using: devices))
@@ -811,6 +839,12 @@ final class WineContainerManager: ObservableObject {
         "c:"="hd"\r\n\
         "d:"="hd"\r\n\
         "z:"="network"\r\n\r\n\
+        [HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug]\r\n\
+        "Auto"="0"\r\n\
+        "Debugger"=""\r\n\r\n\
+        [HKEY_LOCAL_MACHINE\\Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug]\r\n\
+        "Auto"="0"\r\n\
+        "Debugger"=""\r\n\r\n\
         [HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Control\\SecureBoot\\State]\r\n\
         "UEFISecureBootEnabled"=dword:00000001\r\n\r\n\
         [HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion]\r\n\

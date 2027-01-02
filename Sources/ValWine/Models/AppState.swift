@@ -526,12 +526,14 @@ enum RuntimeResolver {
         let versionText = ((try? String(contentsOf: paths.runtimeVersionURL, encoding: .utf8)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let sourceStamp = [
-            "v1",
+            "v2",
             versionText,
             fileSig(fexNtdll),
             fileSig(fexJit64),
             fileSig(fexJit32),
+            fileSig(bundleDir.appendingPathComponent("translator.json")),
             fileSig(baseRT.appendingPathComponent("lib/wine/aarch64-windows/ntoskrnl.exe")),
+            fileSig(baseRT.appendingPathComponent("lib/wine/aarch64-windows/services.exe")),
             fileSig(baseRT.appendingPathComponent("lib/wine/aarch64-unix/win32u.so")),
             fileSig(baseRT.appendingPathComponent("lib/gfx-malt-dxmt/aarch64-unix/winemetal.so"))
         ].joined(separator: "|")
