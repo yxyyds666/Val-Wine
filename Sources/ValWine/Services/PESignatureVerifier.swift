@@ -188,7 +188,7 @@ enum PESignatureVerifier {
         var repairedPrefix = 0
         var unsignedPrefix: [String] = []
         let graphicsManagedNames: Set<String> = [
-            "d3d9.dll", "d3d10core.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "nvapi64.dll"
+            "d3d9.dll", "d3d10core.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "dxil.dll", "nvapi64.dll"
         ]
 
         func needsSync(prefixItem: URL, runtimeSource: URL, state: PECheckState) -> Bool {

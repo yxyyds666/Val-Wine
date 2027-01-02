@@ -126,7 +126,7 @@ struct SettingsSheetView: View {
                                                 ? "当前 macOS 版本低于 26（不支持 Metal 4），已自动锁定默认 DXMT 以避免启动报错"
                                                 : (manager.isMolten3DAvailable
                                                     ? "已就绪：Molten3D（\(manager.molten3DVersionSummary ?? "内置")），切换时自动备份与还原系统 DLL"
-                                                    : "当前运行时未内置 Molten3D，可更新运行时或手动导入 .tzst / 目录")
+                                                    : "当前运行时未内置 Molten3D，可更新运行时或手动导入 .zip / .tzst / 目录")
                                         )
                                         .font(.system(size: 11))
                                         .foregroundStyle(.white.opacity(0.58))

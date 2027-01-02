@@ -505,24 +505,22 @@ final class WineContainerManager: ObservableObject {
         env["VALWINE_AUDIO_ALLOW_UIDS"] = allowedAudio.isEmpty ? "__NONE__" : allowedAudio.joined(separator: "\n")
 
         if effectiveGraphicsBackend == .molten3d, let m3dURL = resolvedMolten3DURL {
-            let m3dWineDir = m3dURL.appendingPathComponent("wine", isDirectory: true).path
+            let m3dWineDir = Self.molten3DWine64Dir(in: m3dURL).path
             let fallbackDxmt = runtime.maltDxmtDllPath
             if FileManager.default.fileExists(atPath: fallbackDxmt.path) {
                 env["WINEDLLPATH"] = "\(m3dWineDir):\(fallbackDxmt.path)"
             } else {
                 env["WINEDLLPATH"] = m3dWineDir
             }
-            env["WINEDLLOVERRIDES"] = "d3d9,d3d11,d3d12,dxgi,nvapi64=n,b;winegstreamer,nvngx="
-            let m3dVulkanLib = m3dURL.appendingPathComponent("vulkan/libMolten3DVulkan.dylib").path
-            if FileManager.default.fileExists(atPath: m3dVulkanLib) {
+            env["WINEDLLOVERRIDES"] = "d3d9,d3d11,d3d12,dxgi,dxil,nvapi64=n,b;winegstreamer,nvngx="
+            if let m3dVulkanLib = Self.molten3DVulkanLibPath(in: m3dURL) {
                 env["WINE_SONAME_LIBVULKAN"] = m3dVulkanLib
             }
-            let m3dVulkanICD = m3dURL.appendingPathComponent("vulkan/Molten3D_icd.json").path
-            if FileManager.default.fileExists(atPath: m3dVulkanICD) {
+            if let m3dVulkanICD = Self.molten3DVulkanICDPath(in: m3dURL) {
                 env["VK_ICD_FILENAMES"] = m3dVulkanICD
                 env["VK_DRIVER_FILES"] = m3dVulkanICD
             }
-            env["MT3D_BACKEND_DIR"] = m3dURL.appendingPathComponent("backend", isDirectory: true).path
+            env["MT3D_BACKEND_DIR"] = Self.molten3DBackendDir(in: m3dURL).path
             env["MT3D_BACKEND"] = "metal"
             env["MT3D_LOG_PATH"] = paths.logsURL.path
             env.removeValue(forKey: "MT3DDEBUG")
@@ -2655,13 +2653,69 @@ final class WineContainerManager: ObservableObject {
     // MARK: - Graphics Backend Switching (DXMT / Molten3D)
 
     private static let molten3DSystem32Files: [String] = [
-        "d3d9.dll", "d3d11.dll", "d3d12.dll", "d3d12.dll.so", "dxgi.dll",
+        "d3d9.dll", "d3d11.dll", "d3d12.dll", "d3d12.dll.so", "dxgi.dll", "dxil.dll",
         "libc++.dll", "libLLVM-21.dll", "libunwind.dll", "libwinpthread-1.dll", "nvapi64.dll"
     ]
 
     private static let molten3DSyswow64Files: [String] = [
-        "d3d9.dll", "libc++.dll", "libunwind.dll", "libwinpthread-1.dll"
+        "d3d9.dll", "d3d11.dll", "dxgi.dll", "libc++.dll", "libunwind.dll", "libwinpthread-1.dll"
     ]
+
+    private static func molten3DWine64Dir(in dir: URL) -> URL {
+        let fm = FileManager.default
+        let wineDir = dir.appendingPathComponent("wine", isDirectory: true)
+        if fm.fileExists(atPath: wineDir.appendingPathComponent("d3d11.dll").path) {
+            return wineDir
+        }
+        return dir.appendingPathComponent("win64", isDirectory: true)
+    }
+
+    private static func molten3DWine32Dir(in dir: URL) -> URL {
+        let fm = FileManager.default
+        let wowDir = dir.appendingPathComponent("wine-wow64", isDirectory: true)
+        if fm.fileExists(atPath: wowDir.path) {
+            return wowDir
+        }
+        return dir.appendingPathComponent("win32", isDirectory: true)
+    }
+
+    private static func molten3DBackendDir(in dir: URL) -> URL {
+        let fm = FileManager.default
+        let backendDir = dir.appendingPathComponent("backend", isDirectory: true)
+        if fm.fileExists(atPath: backendDir.appendingPathComponent("ProjectA-metal.so").path)
+            || fm.fileExists(atPath: backendDir.appendingPathComponent("Molten3D-metal.so").path) {
+            return backendDir
+        }
+        return dir.appendingPathComponent("native", isDirectory: true)
+    }
+
+    private static func molten3DVulkanLibPath(in dir: URL) -> String? {
+        let fm = FileManager.default
+        let candidates = [
+            "backend/libProjectAVulkan.dylib",
+            "native/libProjectAVulkan.dylib",
+            "vulkan/libMolten3DVulkan.dylib"
+        ]
+        for rel in candidates {
+            let p = dir.appendingPathComponent(rel).path
+            if fm.fileExists(atPath: p) { return p }
+        }
+        return nil
+    }
+
+    private static func molten3DVulkanICDPath(in dir: URL) -> String? {
+        let fm = FileManager.default
+        let candidates = [
+            "backend/ProjectA_icd.json",
+            "native/ProjectA_icd.json",
+            "vulkan/Molten3D_icd.json"
+        ]
+        for rel in candidates {
+            let p = dir.appendingPathComponent(rel).path
+            if fm.fileExists(atPath: p) { return p }
+        }
+        return nil
+    }
 
     var resolvedMolten3DURL: URL? {
         let activeRuntime = runtimeInfo ?? resolveActiveRuntime()
@@ -2781,18 +2835,24 @@ final class WineContainerManager: ObservableObject {
            let name = obj["name"] as? String, !name.isEmpty {
             return name
         }
+        let backendDir = Self.molten3DBackendDir(in: dir)
+        if FileManager.default.fileExists(atPath: backendDir.appendingPathComponent("ProjectA-metal.so").path) {
+            return "ProjectA (Molten3D)"
+        }
         return dir.lastPathComponent
     }
 
     private static func isValidMolten3DDirectory(_ dir: URL) -> Bool {
         let fm = FileManager.default
-        let required = [
-            "wine/d3d11.dll",
-            "wine/dxgi.dll",
-            "wine/d3d12.dll.so",
-            "backend/Molten3D-metal.so"
-        ]
-        return required.allSatisfy { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
+        let wine64 = molten3DWine64Dir(in: dir)
+        let backend = molten3DBackendDir(in: dir)
+        let hasFrontend = fm.fileExists(atPath: wine64.appendingPathComponent("d3d11.dll").path)
+            && fm.fileExists(atPath: wine64.appendingPathComponent("dxgi.dll").path)
+        let hasBridge = fm.fileExists(atPath: wine64.appendingPathComponent("d3d12.dll.so").path)
+            || fm.fileExists(atPath: backend.appendingPathComponent("d3d12.dll.so").path)
+        let hasMetalBackend = fm.fileExists(atPath: backend.appendingPathComponent("ProjectA-metal.so").path)
+            || fm.fileExists(atPath: backend.appendingPathComponent("Molten3D-metal.so").path)
+        return hasFrontend && hasBridge && hasMetalBackend
     }
 
     func toggleMaltDxmtDirectPresent() {
@@ -2852,7 +2912,7 @@ final class WineContainerManager: ObservableObject {
             return
         }
         let panel = NSOpenPanel()
-        panel.title = "选择 Molten3D 后端目录或 .tzst 压缩包"
+        panel.title = "选择 Molten3D 后端目录、.zip 或 .tzst 压缩包"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -2868,14 +2928,16 @@ final class WineContainerManager: ObservableObject {
                 objectWillChange.send()
                 statusBannerMessage = "已关联 Molten3D 目录：\(selected.lastPathComponent)"
             } else {
-                statusBannerMessage = "所选目录不是有效的 Molten3D 后端（缺少 wine/d3d11.dll 或 backend/Molten3D-metal.so）"
+                statusBannerMessage = "所选目录不是有效的 Molten3D 后端（缺少 d3d11.dll 或 ProjectA-metal.so / Molten3D-metal.so）"
             }
             return
         }
 
         let lower = selected.lastPathComponent.lowercased()
-        guard lower.hasSuffix(".tzst") || lower.hasSuffix(".tar.zst") else {
-            statusBannerMessage = "请选择 Molten3D 目录或 .tzst / .tar.zst 压缩包。"
+        let isZip = lower.hasSuffix(".zip")
+        let isTzst = lower.hasSuffix(".tzst") || lower.hasSuffix(".tar.zst")
+        guard isZip || isTzst else {
+            statusBannerMessage = "请选择 Molten3D 目录、.zip 或 .tzst / .tar.zst 压缩包。"
             return
         }
 
@@ -2884,8 +2946,13 @@ final class WineContainerManager: ObservableObject {
         do {
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-            proc.arguments = ["--zstd", "-xf", selected.path, "-C", staging.path]
+            if isZip {
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+                proc.arguments = ["-q", selected.path, "-d", staging.path]
+            } else {
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+                proc.arguments = ["--zstd", "-xf", selected.path, "-C", staging.path]
+            }
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = FileHandle.nullDevice
             try proc.run()
@@ -2907,6 +2974,33 @@ final class WineContainerManager: ObservableObject {
                 return
             }
 
+            // Supplement missing LLVM/C++ runtime libraries from built-in Molten3D if importing a bare Rendering-Layers archive
+            if let builtInM3D = (runtimeInfo ?? resolveActiveRuntime())?.molten3DDllPath,
+               fm.fileExists(atPath: builtInM3D.path) {
+                let targetWin64 = Self.molten3DWine64Dir(in: sourceRoot)
+                let targetWin32 = Self.molten3DWine32Dir(in: sourceRoot)
+                let targetBackend = Self.molten3DBackendDir(in: sourceRoot)
+                for f in ["libc++.dll", "libLLVM-21.dll", "libunwind.dll", "libwinpthread-1.dll"] {
+                    let src = builtInM3D.appendingPathComponent("wine/\(f)")
+                    let dst = targetWin64.appendingPathComponent(f)
+                    if fm.fileExists(atPath: src.path) && !fm.fileExists(atPath: dst.path) {
+                        try? fm.copyItem(at: src, to: dst)
+                    }
+                }
+                for f in ["libc++.dll", "libunwind.dll", "libwinpthread-1.dll"] {
+                    let src = builtInM3D.appendingPathComponent("wine-wow64/\(f)")
+                    let dst = targetWin32.appendingPathComponent(f)
+                    if fm.fileExists(atPath: src.path) && !fm.fileExists(atPath: dst.path) {
+                        try? fm.copyItem(at: src, to: dst)
+                    }
+                }
+                let srcLLVM = builtInM3D.appendingPathComponent("backend/libLLVM.dylib")
+                let dstLLVM = targetBackend.appendingPathComponent("libLLVM.dylib")
+                if fm.fileExists(atPath: srcLLVM.path) && !fm.fileExists(atPath: dstLLVM.path) {
+                    try? fm.copyItem(at: srcLLVM, to: dstLLVM)
+                }
+            }
+
             try fm.createDirectory(at: paths.backendsURL, withIntermediateDirectories: true)
             if fm.fileExists(atPath: paths.molten3DBackendURL.path) {
                 try fm.removeItem(at: paths.molten3DBackendURL)
@@ -2914,7 +3008,7 @@ final class WineContainerManager: ObservableObject {
             try fm.moveItem(at: sourceRoot, to: paths.molten3DBackendURL)
             try? fm.removeItem(at: staging)
 
-            state.customMolten3DPath = nil
+            state.customMolten3DPath = paths.molten3DBackendURL.path
             saveState()
             objectWillChange.send()
             statusBannerMessage = "已导入 Molten3D 后端（\(molten3DVersionSummary ?? "molten3d")），可在下方切换启用"
@@ -2988,13 +3082,13 @@ final class WineContainerManager: ObservableObject {
 
         if effectiveGraphicsBackend == .molten3d, let m3dURL = resolvedMolten3DURL {
             linkDir(
-                srcDir: m3dURL.appendingPathComponent("wine", isDirectory: true),
+                srcDir: Self.molten3DWine64Dir(in: m3dURL),
                 targetDir: system32,
                 backupDir: backupSys32,
                 files: Self.molten3DSystem32Files
             )
             linkDir(
-                srcDir: m3dURL.appendingPathComponent("wine-wow64", isDirectory: true),
+                srcDir: Self.molten3DWine32Dir(in: m3dURL),
                 targetDir: syswow64,
                 backupDir: backupWow64,
                 files: Self.molten3DSyswow64Files

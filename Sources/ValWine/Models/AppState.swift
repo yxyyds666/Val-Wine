@@ -526,7 +526,7 @@ enum RuntimeResolver {
         let versionText = ((try? String(contentsOf: paths.runtimeVersionURL, encoding: .utf8)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let sourceStamp = [
-            "v2",
+            "v3",
             versionText,
             fileSig(fexNtdll),
             fileSig(fexJit64),
@@ -535,7 +535,9 @@ enum RuntimeResolver {
             fileSig(baseRT.appendingPathComponent("lib/wine/aarch64-windows/ntoskrnl.exe")),
             fileSig(baseRT.appendingPathComponent("lib/wine/aarch64-windows/services.exe")),
             fileSig(baseRT.appendingPathComponent("lib/wine/aarch64-unix/win32u.so")),
-            fileSig(baseRT.appendingPathComponent("lib/gfx-malt-dxmt/aarch64-unix/winemetal.so"))
+            fileSig(baseRT.appendingPathComponent("lib/gfx-malt-dxmt/aarch64-unix/winemetal.so")),
+            fileSig(baseRT.appendingPathComponent("lib/gfx-molten3d/manifest.json")),
+            fileSig(baseRT.appendingPathComponent("lib/gfx-molten3d/backend/ProjectA-metal.so"))
         ].joined(separator: "|")
 
         let dstRT = paths.managedFexRuntimeURL
